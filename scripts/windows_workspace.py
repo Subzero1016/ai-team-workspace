@@ -32,6 +32,35 @@ def require_free_port(port):
 
 
 @contextmanager
+def initdb_share_path(install):
+    share = install / "share"
+    if not (share / "postgres.bki").is_file():
+        share = share / "postgresql"
+    if not (share / "postgres.bki").is_file():
+        raise RuntimeError(f"找不到 PostgreSQL 初始化文件 postgres.bki，请检查 {install / 'share'}。")
+    if str(share).isascii():
+        yield share
+        return
+
+    # initdb embeds an absolute share filename in a UTF-8 SQL COPY statement.
+    # A temporary drive alias keeps those bytes ASCII on legacy Windows code pages.
+    subst = Path(os.environ["SystemRoot"]) / "System32" / "subst.exe"
+    occupied = {drive[:2].upper() for drive in os.listdrives()}
+    for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+        drive = letter + ":"
+        if drive in occupied:
+            continue
+        mapped = subprocess.run([subst, drive, install], capture_output=True)
+        if mapped.returncode == 0:
+            try:
+                yield Path(drive + "/") / share.relative_to(install)
+            finally:
+                subprocess.run([subst, drive, "/D"], check=True)
+            return
+    raise RuntimeError("无法为 PostgreSQL 初始化建立临时盘符，请检查是否有可用盘符，或使用纯英文项目路径。")
+
+
+@contextmanager
 def database(data):
     if os.environ.get("DATABASE_URL"):
         yield
@@ -47,10 +76,11 @@ def database(data):
         if not password_file.exists():
             with password_file.open("x", encoding="ascii") as stream:
                 stream.write(secrets.token_hex(32))
-        subprocess.run(
-            [bin_dir / "initdb.exe", "-D", cluster, "-U", "workspace", "-A", "scram-sha-256",
-             "--pwfile", password_file, "--encoding=UTF8", "--no-locale"], check=True
-        )
+        with initdb_share_path(bin_dir.parent) as share:
+            subprocess.run(
+                [bin_dir / "initdb.exe", "-L", share, "-D", cluster, "-U", "workspace", "-A", "scram-sha-256",
+                 "--pwfile", password_file, "--encoding=UTF8", "--no-locale"], check=True
+            )
     password = password_file.read_text(encoding="ascii").strip()
     active = subprocess.run([ctl, "status", "-D", cluster], stdout=subprocess.DEVNULL).returncode == 0
     if not active:
