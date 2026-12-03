@@ -9,6 +9,16 @@ ID = Field(default="", max_length=32)
 Title = Field(min_length=1, max_length=120)
 Body = Field(min_length=1, max_length=32000)
 
+MODEL_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "compatible": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "deepseek": "https://api.deepseek.com",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "kimi": "https://api.moonshot.cn/v1",
+}
+
 
 class Limits(BaseModel):
     total_calls: int = Field(default=0, ge=0, le=1000000000)
@@ -22,13 +32,19 @@ class Limits(BaseModel):
 
 class ModelInput(BaseModel):
     name: str = Title
-    provider: Literal["openai", "compatible"] = "compatible"
+    provider: Literal["openai", "compatible", "anthropic", "deepseek", "gemini", "qwen", "kimi"] = (
+        "compatible"
+    )
     model: str = Title
-    base_url: HttpUrl = HttpUrl("https://api.openai.com/v1")
+    base_url: HttpUrl = Field(default_factory=lambda data: HttpUrl(MODEL_BASE_URLS[data["provider"]]))
     api_key: str = Field(default="", max_length=4096)
     clear_api_key: bool = False
     native_tools: bool | None = None
-    structured_output: Literal["json_schema", "json_object"] = "json_schema"
+    structured_output: Literal["json_schema", "json_object"] = Field(
+        default_factory=lambda data: (
+            "json_object" if data["provider"] in {"deepseek", "qwen", "kimi"} else "json_schema"
+        )
+    )
     streaming: bool = True
     context_window: int = Field(default=4096, ge=256, le=4000000)
     output_reserve: int = Field(default=512, ge=64, le=65536)

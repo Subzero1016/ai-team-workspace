@@ -2,7 +2,6 @@ import os
 import time
 from dataclasses import dataclass
 
-from .access import decrypt
 from .db import DATA
 
 os.environ.setdefault("CREWAI_STORAGE_DIR", str(DATA / "crewai"))
@@ -34,31 +33,20 @@ class Completion:
 
 class CrewAIAdapter:
     def complete(self, connection, messages, *, max_tokens, timeout):
-        from .native import ConnectionCheckLLM
+        from .execution.provider_transport import provider
 
         started = time.monotonic()
-        llm = ConnectionCheckLLM(
-            model=connection["model"],
-            base_url=connection["base_url"].rstrip("/"),
-            api_key=decrypt(connection.get("secret", "")) or "local-provider",
-            **(
-                {"max_completion_tokens": max_tokens}
-                if connection.get("provider") == "openai"
-                else {"max_tokens": max_tokens}
-            ),
-            timeout=timeout,
-            max_retries=0,
-            stream=False,
+        limit = "max_completion_tokens" if connection.get("provider") == "openai" else "max_tokens"
+        reply = provider(
+            {**connection, "streaming": False},
+            {"model": connection["model"], "messages": messages, limit: max_tokens},
+            timeout,
         )
-        try:
-            result = llm.call(messages)
-            usage = llm.get_token_usage_summary()
-        finally:
-            llm.close()
+        usage = reply.get("usage") or {}
         return Completion(
-            str(result),
-            usage.prompt_tokens if llm._usage_reported else None,
-            usage.completion_tokens if llm._usage_reported else None,
+            reply["choices"][0]["message"].get("content") or "",
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
             round((time.monotonic() - started) * 1000),
         )
 
@@ -67,7 +55,11 @@ adapter = CrewAIAdapter()
 
 
 def public_error(exc):
-    status = getattr(exc, "status_code", None)
+    from .execution.provider_transport import ProviderResponseError
+
+    if isinstance(exc, ProviderResponseError):
+        return str(exc)
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
     if status in (400, 401, 403, 404, 429):
         return f"模型请求被拒绝（HTTP {status}），请检查模型、密钥和额度。"
     return "模型连接失败或超时，请检查供应商地址、模型和网络。"

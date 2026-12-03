@@ -294,48 +294,79 @@ export function Memory({ project, agent = "" }: { project: string; agent?: strin
   </div>;
 }
 
+const modelProviders = {
+  openai: { label: "OpenAI", url: "https://api.openai.com/v1", format: "json_schema" },
+  anthropic: { label: "Claude（Anthropic）", url: "https://api.anthropic.com/v1", format: "json_schema" },
+  deepseek: { label: "DeepSeek", url: "https://api.deepseek.com", format: "json_object" },
+  gemini: { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/", format: "json_schema" },
+  qwen: { label: "阿里通义千问（Qwen）", url: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "json_object" },
+  kimi: { label: "Kimi（月之暗面）", url: "https://api.moonshot.cn/v1", format: "json_object" },
+  compatible: { label: "OpenAI 兼容接口", url: "https://api.openai.com/v1", format: "json_schema" },
+};
+type ModelProvider = keyof typeof modelProviders;
+
+function modelProvider(value: unknown): ModelProvider {
+  return typeof value === "string" && Object.hasOwn(modelProviders, value) ? value as ModelProvider : "openai";
+}
+
 export function Models() {
   const { rows } = useRows("/models");
   const [editing, setEditing] = useState("");
-  const { call, busy, report } = useCall();
   const model = rows.find(row => row.id === editing);
   return <><Title title="设置与模型" detail="模型连接可供多个员工使用。各员工的会话和任务独立保存。"/>
     <div className="split"><aside className="card panel list-pane"><div className="panel-title"><h2>模型连接</h2><button title="添加模型" onClick={() => setEditing("")}><Plus size={16}/></button></div>
-      {rows.map(row => <button key={row.id} className={`item ${editing === row.id ? "selected" : ""}`} onClick={() => setEditing(row.id)}><span className="row-avatar"><KeyRound size={17}/></span><div><strong>{row.name}</strong><small>{String(row.model)}</small></div></button>)}
+      {rows.map(row => <button key={row.id} className={`item ${editing === row.id ? "selected" : ""}`} onClick={() => setEditing(row.id)}><span className="row-avatar"><KeyRound size={17}/></span><div><strong>{row.name}</strong><small>{modelProviders[modelProvider(row.provider)].label} · {String(row.model)}</small></div></button>)}
       {!rows.length && <Empty>暂无模型连接。</Empty>}
-    </aside><section className="card panel"><div className="panel-title"><h2>{model ? "编辑模型连接" : "添加模型连接"}</h2>
+    </aside><ModelConnection key={editing} model={model} onSaved={setEditing}/></div><Audit/>
+  </>;
+}
+
+function ModelConnection({ model, onSaved }: { model?: Row; onSaved: (id: string) => void }) {
+  const { call, busy, report } = useCall();
+  const [provider, setProvider] = useState(() => modelProvider(model?.provider));
+  const [baseUrl, setBaseUrl] = useState(() => String(model?.base_url || modelProviders[provider].url));
+  const [format, setFormat] = useState(() => String(model?.structured_output || modelProviders[provider].format));
+  const fixedFormat = provider === "anthropic" || provider === "deepseek";
+  return <section className="card panel"><div className="panel-title"><h2>{model ? "编辑模型连接" : "添加模型连接"}</h2>
       {model && <button disabled={busy} onClick={async () => {
         const result = await call<{ milliseconds: number }>(`/models/${model.id}/test`, "POST");
         if (result) report(`模型连通，耗时 ${result.milliseconds} ms。`);
       }}>测试连接</button>}</div>
-      <form key={editing} className="form-grid" onSubmit={async e => {
+      <form className="form-grid" onSubmit={async e => {
         const data = fields(e);
         const row = await call(model ? `/models/${model.id}` : "/models", model ? "PUT" : "POST", {
-          name: string(data, "name"), model: string(data, "model"), provider: string(data, "provider"),
-          base_url: string(data, "base_url"), api_key: string(data, "api_key"), clear_api_key: selected(data, "clear_api_key"),native_tools:selected(data,"native_tools"),structured_output:string(data,"structured_output"),streaming:selected(data,"streaming"), input_price: number(data, "input_price"),
+          name: string(data, "name"), model: string(data, "model"), provider,
+          base_url: baseUrl, api_key: string(data, "api_key"), clear_api_key: selected(data, "clear_api_key"),native_tools:selected(data,"native_tools"),structured_output:fixedFormat ? modelProviders[provider].format : format,streaming:selected(data,"streaming"), input_price: number(data, "input_price"),
           context_window: number(data, "context_window", 4096), output_reserve: number(data, "output_reserve", 512),
           output_price: number(data, "output_price"),cached_input_price:string(data,"cached_input_price")?number(data,"cached_input_price"):null, limits: limits(data),
         });
-        if (row) setEditing(row.id);
+        if (row) onSaved(row.id);
       }}>
         <Field label="连接名称"><input name="name" required defaultValue={model?.name}/></Field>
-        <Field label="供应商"><select name="provider" defaultValue={String(model?.provider || "openai")}><option value="openai">OpenAI</option><option value="compatible">OpenAI 兼容接口</option></select></Field>
+        <Field label="供应商"><select name="provider" value={provider} onChange={e => {
+          const next = modelProvider(e.target.value);
+          setProvider(next);
+          setBaseUrl(next === model?.provider ? String(model.base_url) : modelProviders[next].url);
+          setFormat(next === model?.provider ? String(model.structured_output || modelProviders[next].format) : modelProviders[next].format);
+        }}>
+          {Object.entries(modelProviders).map(([value, item]) => <option key={value} value={value}>{item.label}</option>)}
+        </select></Field>
         <Field label="模型 ID"><input name="model" required defaultValue={String(model?.model || "")}/></Field>
-        <Field label="Base URL"><input name="base_url" required type="url" defaultValue={String(model?.base_url || "https://api.openai.com/v1")}/></Field>
-        <Field label={model ? "替换 API Key（可留空）" : "API Key"}><input name="api_key" type="password" autoComplete="new-password"/></Field>
+        <Field label="Base URL"><input name="base_url" required type="url" value={baseUrl} onChange={e => setBaseUrl(e.target.value)}/></Field>
+        {provider === "compatible" && <small>使用中转站时，填写其 Chat Completions API 地址和中转站提供的模型 ID。</small>}
+        <Field label={model ? "替换 API Key（可留空）" : "API Key"}><input key={provider} name="api_key" type="password" autoComplete="new-password"/></Field>
         <Field label="单次上下文窗口（Token）"><input type="number" name="context_window" min={256} max={4000000} required defaultValue={Number(model?.context_window || 4096)}/></Field>
         <Field label="单次输出预留（Token）"><input type="number" name="output_reserve" min={64} max={65536} required defaultValue={Number(model?.output_reserve || 512)}/></Field>
         <Field label="输入单价（每百万 Token）"><input type="number" min="0" step="any" name="input_price" defaultValue={Number(model?.input_price || 0)}/></Field>
         <Field label="缓存输入单价（可留空，每百万 Token）"><input type="number" min="0" step="any" name="cached_input_price" defaultValue={model?.cached_input_price==null?"":Number(model.cached_input_price)}/></Field>
         <Field label="输出单价（每百万 Token）"><input type="number" min="0" step="any" name="output_price" defaultValue={Number(model?.output_price || 0)}/></Field>
         {!!model?.has_key && <label className="check"><input type="checkbox" name="clear_api_key"/>清除已保存的密钥</label>}
-        <Field label="结构化输出协议"><select name="structured_output" defaultValue={String(model?.structured_output||"json_schema")}><option value="json_schema">JSON Schema</option><option value="json_object">JSON 对象（本地校验）</option></select></Field>
+        <Field label="结构化输出协议"><select name="structured_output" value={fixedFormat ? modelProviders[provider].format : format} disabled={fixedFormat} onChange={e => setFormat(e.target.value)}><option value="json_schema">{provider === "anthropic" ? "Claude 工具输入 Schema" : "JSON Schema"}</option><option value="json_object">JSON 对象（本地校验）</option></select></Field>
         <label className="check"><input name="streaming" type="checkbox" defaultChecked={model?.streaming!==false}/>支持流式回复</label>
         <label className="check"><input type="checkbox" name="native_tools" defaultChecked={model?.native_tools===true}/>此模型支持原生工具调用</label><small>兼容模式下，模型提交动作建议，写入与外部调用须经审批。</small><Limits value={model?.limits}/>
         <Button disabled={busy}>保存连接</Button>
       </form>
-    </section></div><Audit/>
-  </>;
+    </section>;
 }
 
 export function ToolCenter() {
