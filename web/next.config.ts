@@ -5,7 +5,7 @@ import path from "node:path";
 let root = process.cwd();
 while (!existsSync(path.join(root,"backend/platform_app/release.py")) && path.dirname(root)!==root) root=path.dirname(root);
 const build = existsSync(path.join(root,"backend/platform_app/release.py"))
-  ? execFileSync("python3",[path.join(root,"backend/platform_app/release.py"),process.cwd()],{encoding:"utf8"}).trim()
+  ? execFileSync(process.platform === "win32" ? "python" : "python3",[path.join(root,"backend/platform_app/release.py"),process.cwd()],{encoding:"utf8"}).trim()
   : process.env.PLATFORM_BUILD_ID || "unidentified";
 
 const config: NextConfig = {

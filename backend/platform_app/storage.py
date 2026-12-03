@@ -25,19 +25,24 @@ class LocalArtifactStore:
             raise HTTPException(403, "无效的文件范围")
         with ExitStack() as stack:
             try:
-                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                directory = os.open(DATA, flags)
-                stack.callback(os.close, directory)
-                for part in ("artifacts", org):
-                    if create:
-                        try:
-                            os.mkdir(part, 0o700, dir_fd=directory)
-                        except FileExistsError:
-                            pass
-                    directory = os.open(part, flags, dir_fd=directory)
+                if os.name == "nt":
+                    from .windows_storage import open_file
+
+                    fd = open_file(stack, DATA, org, key, create)
+                else:
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    directory = os.open(DATA, flags)
                     stack.callback(os.close, directory)
-                mode = os.O_WRONLY | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY | os.O_NONBLOCK
-                fd = os.open(key, mode | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                    for part in ("artifacts", org):
+                        if create:
+                            try:
+                                os.mkdir(part, 0o700, dir_fd=directory)
+                            except FileExistsError:
+                                pass
+                        directory = os.open(part, flags, dir_fd=directory)
+                        stack.callback(os.close, directory)
+                    mode = os.O_WRONLY | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY | os.O_NONBLOCK
+                    fd = os.open(key, mode | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise HTTPException(403, "非法文件类型")
@@ -61,7 +66,7 @@ class LocalArtifactStore:
         class ScopedFile(FileResponse):
             async def __call__(self, scope, receive, send):
                 with store.open(org, key) as fd:
-                    self.path = f"/dev/fd/{fd}"
+                    self.path = str(DATA / "artifacts" / org / key) if os.name == "nt" else f"/dev/fd/{fd}"
                     self.stat_result = os.fstat(fd)
                     self.set_stat_headers(self.stat_result)
                     # A deferred pathsend would outlive the pinned file descriptor.
