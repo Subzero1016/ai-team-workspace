@@ -110,7 +110,7 @@ def own_child_processes():
     import win32api
     import win32job
 
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, f"AI-Team-Workspace-{secrets.token_hex(16)}")
     kind = win32job.JobObjectExtendedLimitInformation
     limits = win32job.QueryInformationJobObject(job, kind)
     limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
