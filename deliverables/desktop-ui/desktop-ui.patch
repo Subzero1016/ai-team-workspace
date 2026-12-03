@@ -1,0 +1,3971 @@
+diff --git a/backend/platform_app/api.py b/backend/platform_app/api.py
+index 6bed734..95a5108 100644
+--- a/backend/platform_app/api.py
++++ b/backend/platform_app/api.py
+@@ -2,7 +2,7 @@ import os
+ from collections.abc import Generator
+ from typing import Annotated
+ 
+-from fastapi import Depends, FastAPI, Header, HTTPException
++from fastapi import Depends, FastAPI, Header, HTTPException, Request
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ from sqlalchemy import select
+@@ -38,13 +38,20 @@ def get_db() -> Generator:
+ DB = Annotated[DatabaseSession, Depends(get_db)]
+ 
+ 
+-def selected_company(db: DB, x_workspace: Annotated[str, Header()] = "local"):
++def selected_company(db: DB, request: Request, x_workspace: Annotated[str, Header()] = "local"):
+     root = organization()
+     if identity.principal.get():
+         return identity.managed_workspace(db, root, x_workspace)
+     if x_workspace == "local":
+         return root
+-    workspace = get(db, root, "workspace", x_workspace)
++    from .db import Record
++
++    scope = select(Record).filter_by(org=root, kind="workspace", id=x_workspace)
++    if request.method not in {"GET", "HEAD", "OPTIONS"}:
++        scope = scope.with_for_update(read=True)
++    workspace = db.scalar(scope)
++    if not workspace or workspace.data.get("archived"):
++        raise HTTPException(404, "工作空间不存在或已归档")
+     if workspace.data.get("managed"):
+         raise HTTPException(403, "请通过身份网关访问此工作区")
+     return workspace.id
+@@ -94,7 +101,22 @@ def list_kind(db, org, kind, **scope):
+ 
+ @app.get("/models")
+ def list_models(db: DB, org: Org):
+-    return [{**row, "native_tools": models.native_tools_enabled(row)} for row in list_kind(db, org, "model")]
++    default = next(iter(records(db, org, "default_model")), None)
++    return [{**row, "default": bool(default and default.data["model"] == row["id"]),
++             "native_tools": models.native_tools_enabled(row)} for row in list_kind(db, org, "model")]
++
++
++@app.put("/models/{key}/default")
++def default_model(key: str, db: DB, org: Org):
++    from sqlalchemy.dialects.postgresql import insert
++
++    from .db import Record
++
++    get(db, org, "model", key)
++    stmt = insert(Record).values(org=org, kind="default_model", key="default", data={"model": key})
++    db.execute(stmt.on_conflict_do_update(index_elements=["org", "kind", "key"], set_={"data": {"model": key}}))
++    audit(db, org, "model.default", target=key)
++    return {"id": key}
+ 
+ 
+ @app.get("/models/{key}/available")
+@@ -204,7 +226,7 @@ def add_agent(payload: AgentInput, db: DB, org: Org):
+             get(db, org, "model", key_id)
+     from .capabilities import synchronize
+ 
+-    row = put(db, org, "agent", payload.model_dump())
++    row = put(db, org, "agent", payload.model_dump(exclude={"limits"} if "limits" not in payload.model_fields_set else set()))
+     synchronize(db, org, row, payload.tools)
+     return view(row)
+ 
+@@ -219,7 +241,7 @@ def edit_agent(key: str, payload: AgentInput, db: DB, org: Org):
+ 
+     db.refresh(row, with_for_update=True)
+     synchronize(db, org, row, payload.tools)
+-    row.data = {**row.data, **payload.model_dump()}
++    row.data = {**row.data, **payload.model_dump(exclude={"limits"} if "limits" not in payload.model_fields_set else set())}
+     audit(db, org, "agent.update", target=key)
+     return view(row)
+ 
+@@ -232,14 +254,16 @@ def duplicate_agent(key: str, db: DB, org: Org):
+ 
+ @app.delete("/agents/{key}")
+ def remove_agent(key: str, db: DB, org: Org):
+-    from .db import Record, Run
+-
+-    row = get(db, org, "agent", key)
+-    if db.scalar(select(Run.id).filter_by(org=org, agent=key).limit(1)) or db.scalar(
+-        select(Record.id).filter_by(org=org, agent=key).limit(1)
+-    ):
+-        raise HTTPException(409, "员工仍有关联记录，可在员工设置中停用")
+-    db.delete(row)
++    from .collaboration import TERMINAL
++    from .db import Run
++
++    row = get(db, org, "agent", key, lock=True)
++    if db.scalar(select(Run.id).filter_by(org=org, agent=key).where(Run.status.not_in(TERMINAL)).limit(1)):
++        raise HTTPException(409, "请先结束该员工的任务")
++    row.kind = "removed_agent"
++    row.data = {**row.data, "enabled": False}
++    for entry in records(db, org, "member", agent=key):
++        db.delete(entry)
+     audit(db, org, "agent.delete", target=key)
+     return {"ok": True}
+ 
+@@ -260,6 +284,33 @@ def conversations(agent: str, db: DB, org: Org, project: str = ""):
+     return list_kind(db, org, "conversation", agent=agent, project=project)
+ 
+ 
++@app.patch("/conversations/{key}")
++def rename_conversation(key: str, payload: ConversationInput, db: DB, org: Org):
++    row = get(db, org, "conversation", key, lock=True)
++    if row.agent != payload.agent or row.project != payload.project:
++        raise HTTPException(404, "会话范围不匹配")
++    row.data = {**row.data, "name": payload.name}
++    audit(db, org, "conversation.rename", target=key)
++    return view(row)
++
++
++@app.delete("/conversations/{key}")
++def remove_conversation(key: str, db: DB, org: Org):
++    from sqlalchemy import delete
++
++    from .collaboration import TERMINAL
++    from .db import Record, Run
++
++    row = get(db, org, "conversation", key, lock=True)
++    if db.scalar(select(Run.id).filter_by(org=org, conversation=key).where(Run.status.not_in(TERMINAL)).limit(1)):
++        raise HTTPException(409, "请先结束会话中的任务")
++    db.execute(delete(Record).where(Record.org == org, Record.parent == key,
++                                    Record.kind.in_(["chat", "chat_summary"])))
++    db.delete(row)
++    audit(db, org, "conversation.delete", target=key)
++    return {"id": key}
++
++
+ @app.post("/conversations/{key}/chat/{message_id}/continue")
+ def continue_from_message(key: str, message_id: str, db: DB, org: Org):
+     source = get(db, org, "conversation", key)
+diff --git a/backend/platform_app/collaboration.py b/backend/platform_app/collaboration.py
+index 5313a99..3c9eaff 100644
+--- a/backend/platform_app/collaboration.py
++++ b/backend/platform_app/collaboration.py
+@@ -114,8 +114,8 @@ def create_run(db, org, value: RunInput, *, internal=False, extra=None):
+             previous_turn = active.id
+         elif active:
+             raise HTTPException(409, "当前会话还有未结束的运行")
++    agent = get(db, org, "agent", value.agent, lock=True)
+     member(db, org, value.project, value.agent)
+-    agent = get(db, org, "agent", value.agent)
+     project_connection = (
+         get(db, org, "project", value.project).data.get("connection") if value.project else ""
+     )
+diff --git a/backend/platform_app/desktop_storage.py b/backend/platform_app/desktop_storage.py
+new file mode 100644
+index 0000000..cf9f924
+--- /dev/null
++++ b/backend/platform_app/desktop_storage.py
+@@ -0,0 +1,69 @@
++"""Remove only catalogued artifacts or rebuildable index stamps in a workspace."""
++
++import os
++import stat
++from contextlib import ExitStack
++
++from fastapi import HTTPException
++
++from .db import DATA
++
++
++def storage_path(org, area):
++    if not org.isalnum() or area not in {"artifacts", "vectors"}:
++        raise HTTPException(422, "无效的工作空间路径")
++    path = DATA / area / org
++    if path.resolve() != path or any(p.is_mount() for p in (path.parent, path)):
++        raise HTTPException(409, "存储目录不是当前工作空间的独立目录")
++    return path
++
++
++def stamps(org):
++    root = storage_path(org, "vectors")
++    return [p.relative_to(DATA) for p in root.rglob("indexed-versions")]
++
++
++def unlink_scoped(relative):
++    if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 3:
++        raise HTTPException(422, "无效的清理路径")
++    path = DATA / relative
++    try:
++        if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
++            raise HTTPException(409, "仅可清理此空间的普通文件")
++        with ExitStack() as stack:
++            if os.name == "nt":
++                import win32con
++                import win32file
++
++                for directory in reversed(path.parents):
++                    if directory != DATA and not directory.is_relative_to(DATA):
++                        continue
++                    handle = win32file.CreateFile(
++                        str(directory),
++                        win32con.GENERIC_READ,
++                        win32con.FILE_SHARE_READ,
++                        None,
++                        win32con.OPEN_EXISTING,
++                        win32con.FILE_FLAG_OPEN_REPARSE_POINT | win32con.FILE_FLAG_BACKUP_SEMANTICS,
++                        None,
++                    )
++                    stack.callback(handle.Close)
++                    if win32file.GetFileInformationByHandle(handle)[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
++                        raise HTTPException(409, "无法清理重解析目录")
++                path.unlink()
++            else:
++                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++                fd = os.open(DATA, flags)
++                stack.callback(os.close, fd)
++                device = os.fstat(fd).st_dev
++                for part in relative.parts[:-1]:
++                    fd = os.open(part, flags, dir_fd=fd)
++                    stack.callback(os.close, fd)
++                    if os.fstat(fd).st_dev != device:
++                        raise HTTPException(409, "无法跨存储设备清理")
++                os.unlink(relative.name, dir_fd=fd)
++    except FileNotFoundError:
++        return False
++    except OSError as exc:
++        raise HTTPException(409, "文件正在使用或无法安全清理") from exc
++    return True
+diff --git a/backend/platform_app/execution_policy.py b/backend/platform_app/execution_policy.py
+index 80a9d84..f42d92d 100644
+--- a/backend/platform_app/execution_policy.py
++++ b/backend/platform_app/execution_policy.py
+@@ -45,7 +45,9 @@ def configurations(db, run):
+ 
+ 
+ def limits_for(run, agent, project, connection):
+-    entries = [row.data.get("limits", DEFAULTS) for row in (agent, project, connection) if row]
++    entries = [row.data.get("limits", DEFAULTS) for row in (project, connection) if row]
++    if "limits" in agent.data:
++        entries.append(agent.data["limits"])
+     entries.append(run.data.get("limits", DEFAULTS))
+     return {key: min(entry.get(key, DEFAULTS[key]) for entry in entries) for key in DEFAULTS}
+ 
+@@ -67,7 +69,7 @@ def at_capacity(db, run, agent, project, connection):
+         Run.id,
+     )
+     constraints = [
+-        (Run.agent == agent.id, agent.data["limits"]["concurrency"]),
++        (Run.agent == agent.id, agent.data.get("limits", DEFAULTS)["concurrency"]),
+         (model == connection.id, connection.data["limits"]["concurrency"]),
+         (tree == scope, run.data["limits"]["concurrency"]),
+     ]
+diff --git a/backend/platform_app/schema.py b/backend/platform_app/schema.py
+index d50db4b..964f9a7 100644
+--- a/backend/platform_app/schema.py
++++ b/backend/platform_app/schema.py
+@@ -56,7 +56,8 @@ class ModelInput(BaseModel):
+ 
+ class AgentInput(BaseModel):
+     name: str = Title
+-    role: str = Title
++    avatar: str = Field(default="", max_length=6)
++    role: str = Field(default="AI 助手", min_length=1, max_length=120)
+     goal: str = Field(default="", max_length=4000)
+     prompt: str = Field(default="", max_length=12000)
+     skills: str = Field(default="", max_length=4000)
+diff --git a/backend/platform_app/workspace_api.py b/backend/platform_app/workspace_api.py
+index 0da3038..398b30e 100644
+--- a/backend/platform_app/workspace_api.py
++++ b/backend/platform_app/workspace_api.py
+@@ -1,31 +1,34 @@
+ from datetime import timedelta
++from typing import Annotated
+ from zoneinfo import ZoneInfo
+ 
+-from fastapi import HTTPException
++from fastapi import Header, HTTPException
+ from pydantic import BaseModel, Field
+ from sqlalchemy import Float, cast, func, select
+ 
+-from .access import get, organization
++from .access import audit, get, organization
+ from .api import DB, Org, app
+ from .db import Record, Run, now, put, records, view
+ from .identity import principal
+ 
++SpaceHeader = Annotated[str, Header()]
++
+ 
+ class CompanyInput(BaseModel):
+     name: str = Field(min_length=1, max_length=120)
+ 
+ 
+ @app.get("/workspaces")
+-def companies(db: DB):
++def companies(db: DB, include_archived: bool = False):
+     user = principal.get()
+     if user:
+         return [{"id": "local", "name": "个人空间"}, {"id": "company", "name": user["tenant"]}]
+     return [
+         {"id": "local", "name": "本地工作空间"},
+         *[
+-            {"id": row.id, "name": row.data["name"]}
++            {"id": row.id, "name": row.data["name"], "archived": bool(row.data.get("archived"))}
+             for row in records(db, organization(), "workspace")
+-            if not row.data.get("managed")
++            if not row.data.get("managed") and (include_archived or not row.data.get("archived"))
+         ],
+     ]
+ 
+@@ -36,6 +39,7 @@ def new_company(value: CompanyInput, db: DB):
+     if not name:
+         raise HTTPException(422, "请输入公司名称")
+     row = put(db, organization(), "workspace", {"name": name})
++    audit(db, organization(), "workspace.create", target=row.id)
+     return {"id": row.id, "name": name}
+ 
+ 
+@@ -115,3 +119,103 @@ def edit_note(key: str, value: NoteInput, db: DB, org: Org):
+ def delete_note(key: str, db: DB, org: Org):
+     db.delete(get(db, org, "operator_note", key))
+     return {"id": key}
++
++
++class SpaceChange(BaseModel):
++    name: str | None = Field(default=None, min_length=1, max_length=120)
++    archived: bool | None = None
++
++
++class SpaceRemoval(BaseModel):
++    name: str
++    files_path: str = ""
++
++
++def space_target(db, key, current):
++    if principal.get() or current not in {"local", key}:
++        raise HTTPException(403, "无工作空间管理权限")
++    root = organization()
++    if key == "local":
++        return root, None
++    row = get(db, root, "workspace", key, lock=True)
++    if row.data.get("managed"):
++        raise HTTPException(403, "由身份提供方管理的空间")
++    return row.id, row
++
++
++def ensure_idle(db, scope):
++    from .collaboration import TERMINAL
++
++    if db.scalar(select(Run.id).filter_by(org=scope).where(Run.status.not_in(TERMINAL)).limit(1)):
++        raise HTTPException(409, "空间仍有未结束的任务，请先取消任务或等待完成")
++
++
++@app.get("/workspaces/{key}/impact")
++def impact(key: str, db: DB, x_workspace: SpaceHeader = "local"):
++    from .desktop_storage import stamps, storage_path
++
++    scope, _ = space_target(db, key, x_workspace)
++    counts = dict(
++        db.execute(select(Record.kind, func.count()).where(Record.org == scope).group_by(Record.kind)).all()
++    )
++    return {
++        "counts": counts,
++        "runs": db.scalar(select(func.count()).select_from(Run).where(Run.org == scope)),
++        "cache": len(stamps(scope)),
++        "cache_path": str(storage_path(scope, "vectors")),
++        "path": str(storage_path(scope, "artifacts")),
++    }
++
++
++@app.patch("/workspaces/{key}")
++def change_space(key: str, value: SpaceChange, db: DB, x_workspace: SpaceHeader = "local"):
++    scope, row = space_target(db, key, x_workspace)
++    if row is None:
++        raise HTTPException(409, "本地入口空间不可归档或重命名")
++    changes = value.model_dump(exclude_none=True)
++    if "name" in changes:
++        changes["name"] = changes["name"].strip()
++        if not changes["name"]:
++            raise HTTPException(422, "请输入空间名称")
++    if changes.get("archived"):
++        ensure_idle(db, scope)
++    row.data = {**row.data, **changes}
++    audit(db, organization(), "workspace.update", target=key, changes=changes)
++    return view(row)
++
++
++@app.post("/workspaces/{key}/clean")
++def clean_space(key: str, db: DB, x_workspace: SpaceHeader = "local"):
++    from .desktop_storage import stamps, unlink_scoped
++
++    scope, _ = space_target(db, key, x_workspace)
++    ensure_idle(db, scope)
++    count = sum(unlink_scoped(p) for p in stamps(scope))
++    audit(db, organization(), "workspace.clean", target=key, removed=count)
++    return {"removed": count}
++
++
++@app.delete("/workspaces/{key}")
++def delete_space(key: str, value: SpaceRemoval, db: DB, x_workspace: SpaceHeader = "local"):
++    from sqlalchemy import delete
++
++    from .db import DATA, Event
++    from .desktop_storage import storage_path, unlink_scoped
++
++    scope, row = space_target(db, key, x_workspace)
++    if row is None or value.name != row.data["name"]:
++        raise HTTPException(409, "空间名称不符或为本地入口空间")
++    ensure_idle(db, scope)
++    removed = 0
++    if value.files_path:
++        folder = storage_path(scope, "artifacts")
++        if value.files_path != str(folder):
++            raise HTTPException(422, "确认路径与工作空间文件目录不符")
++        for artifact in records(db, scope, "artifact"):
++            removed += unlink_scoped(folder.relative_to(DATA) / artifact.id)
++    db.execute(delete(Event).where(Event.run.in_(select(Run.id).where(Run.org == scope))))
++    db.execute(delete(Run).where(Run.org == scope))
++    db.execute(delete(Record).where(Record.org == scope, Record.kind != "audit"))
++    db.delete(row)
++    audit(db, organization(), "workspace.delete", target=key, removed_files=removed)
++    return {"id": key}
+diff --git a/tests/test_desktop_lifecycle.py b/tests/test_desktop_lifecycle.py
+new file mode 100644
+index 0000000..4298b08
+--- /dev/null
++++ b/tests/test_desktop_lifecycle.py
+@@ -0,0 +1,84 @@
++# ruff: noqa: F811
++from platform_app.db import DATA, Session, put
++from test_platform import client, post  # noqa: F401
++
++
++def test_workspace_lifecycle_and_storage_boundaries(client):
++    space = post(client, "/workspaces", name="待整理")
++    key = space["id"]
++    base = "/workspaces/" + key
++    headers = {"X-Workspace": key}
++    assert client.patch(base, json={"name": "资料组"}).is_success
++    model = client.post("/models", headers=headers, json={"name": "测试", "model": "example"}).json()
++    person = client.post("/agents", headers=headers, json={"name": "编辑", "connection": model["id"]}).json()
++    assert person["role"] == "AI 助手" and person["tools"] == [] and "limits" not in person
++    assert client.get(base + "/impact", headers={"X-Workspace": "another"}).status_code == 403
++    work = client.post(
++        "/runs", headers=headers, json={"agent": person["id"], "title": "草拟", "instruction": "整理"}
++    ).json()
++    assert client.patch(base, json={"archived": True}).status_code == 409
++    assert client.request("DELETE", base, json={"name": "资料组"}).status_code == 409
++    assert client.post("/runs/" + work["id"] + "/control/cancel", headers=headers).is_success
++    assert client.patch(base, json={"archived": True}).is_success
++    assert key not in [r["id"] for r in client.get("/workspaces").json()]
++    assert client.get("/agents", headers=headers).status_code == 404
++    assert client.patch(base, json={"archived": False}).is_success
++    assert client.get("/agents", headers=headers).json()[0]["id"] == person["id"]
++    artifact = client.post("/artifacts", headers=headers, files={"file": ("note.txt", b"keep")}).json()
++    root = DATA / "artifacts" / key
++    stamp = DATA / "vectors" / key / "test" / "indexed-versions"
++    stamp.parent.mkdir(parents=True)
++    stamp.write_text("digest")
++    impact = client.get(base + "/impact").json()
++    assert impact["cache"] == 1 and impact["counts"]["artifact"] == 1 and impact["path"] == str(root)
++    assert client.post(base + "/clean").json()["removed"] == 1
++    assert not stamp.exists() and (root / artifact["id"]).read_bytes() == b"keep"
++    assert client.request("DELETE", base, json={"name": "资料组", "files_path": str(DATA)}).status_code == 422
++    assert client.request("DELETE", base, json={"name": "错误名称"}).status_code == 409
++    assert client.request("DELETE", base, json={"name": "资料组"}).is_success
++    assert (root / artifact["id"]).read_bytes() == b"keep"
++    assert client.get("/agents", headers=headers).status_code == 404
++
++
++def test_permanent_delete_rejects_alias_and_preserves_uncatalogued_files(client, tmp_path):
++    space = post(client, "/workspaces", name="文件空间")
++    key = space["id"]
++    base = "/workspaces/" + key
++    with Session.begin() as db:
++        file_id = put(db, key, "artifact", {"name": "交付"}).id
++    root = DATA / "artifacts" / key
++    root.mkdir(parents=True, exist_ok=True)
++    other = tmp_path / "other"
++    other.write_text("keep")
++    target = root / file_id
++    target.symlink_to(other)
++    value = {"name": "文件空间", "files_path": str(root)}
++    assert client.request("DELETE", base, json=value).status_code == 409
++    assert other.read_text() == "keep"
++    target.unlink()
++    target.write_text("delivery")
++    (root / "unlisted").write_text("keep")
++    assert client.request("DELETE", base, json=value).is_success
++    assert not target.exists() and (root / "unlisted").read_text() == "keep"
++
++
++def test_conversation_lifecycle_and_default_model(client):
++    model = post(client, "/models", name="连接", model="example")
++    assert client.put("/models/" + model["id"] + "/default").is_success
++    assert next(r for r in client.get("/models").json() if r["id"] == model["id"])["default"]
++    agent = post(client, "/agents", name="员工", connection=model["id"])
++    conv = post(client, "/conversations", name="初稿", agent=agent["id"])
++    base = "/conversations/" + conv["id"]
++    assert client.patch(base, json={"name": "提纲", "agent": agent["id"]}).json()["name"] == "提纲"
++    assert client.patch(base, json={"name": "无权", "agent": "other"}).status_code == 404
++    other = post(client, "/workspaces", name="另一个工作空间")
++    assert client.delete(base, headers={"X-Workspace": other["id"]}).status_code == 404
++    run = post(
++        client, "/runs", title="整理", instruction="列出要点", agent=agent["id"], conversation=conv["id"]
++    )
++    assert client.delete(base).status_code == 409
++    assert client.delete("/agents/" + agent["id"]).status_code == 409
++    assert client.post("/runs/" + run["id"] + "/control/cancel").is_success
++    assert client.delete(base).is_success
++    assert client.delete("/agents/" + agent["id"]).is_success
++    assert client.get("/runs/" + run["id"]).is_success
+diff --git a/web/app/agent-capabilities.tsx b/web/app/agent-capabilities.tsx
+index b9cbd74..ad79b40 100644
+--- a/web/app/agent-capabilities.tsx
++++ b/web/app/agent-capabilities.tsx
+@@ -512,7 +512,7 @@ export function McpGuide({
+   employee?: Row;
+   project?: string;
+ }) {
+-  const [step,setStep]=useState(1);
++  const [step,setStep]=useState(employee ? 2 : 1);
+   const [connectionHint,setConnectionHint]=useState("");
+   const [editing,setEditing]=useState<Row>();
+   const [scope, setScope] = useState(initial),
+@@ -566,7 +566,8 @@ export function McpGuide({
+           </select>
+         </Field>
+       )}
+-      <div className="area-tabs" aria-label="MCP 配置步骤">{["连接服务","选择工具","授权员工"].map((name,i)=><button key={name} aria-current={step===i+1?"step":undefined} disabled={i>0 && (!conn || (i===2 && !method))} onClick={()=>{setStep(i+1);setEditing(undefined);}}>{i+1} · {name}</button>)}</div>
++      {employee&&<><Field label="已接入的 MCP 服务"><select value={conn?.id||""} onChange={e=>{setKey(e.target.value);setChosen("");setStep(2);setEditing(undefined);}}>{servers.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></Field>{!servers.length&&<a href="#tools">前往系统设置接入服务</a>}</>}
++      <div className="area-tabs" aria-label="MCP 配置步骤">{["连接服务","选择工具","授权员工"].map((name,i)=>employee&&i===0?null:<button key={name} aria-current={step===i+1?"step":undefined} disabled={i>0 && (!conn || (i===2 && !method))} onClick={()=>{setStep(i+1);setEditing(undefined);}}>{i+1} · {name}</button>)}</div>
+       {step===1 && <><p>使用 Streamable HTTP 服务地址测试连接，连接成功后自动发现工具。</p>
+       <div className="toolbar">
+         <button
+@@ -710,7 +711,7 @@ export function McpGuide({
+             <strong>{meta?.risk==="read"?"声明只读":meta?.effect==="write"?"可能写入":"风险未知"}</strong>
+             <ToolParameters schema={catalog[method]}/>
+             <div className="toolbar"><button className="primary" onClick={()=>{setEditing(undefined);setStep(3);}}>授权此工具</button>
+-            <button onClick={()=>call("/mcp/"+conn.id+"/tools/"+encodeURIComponent(method)+q+"&enabled="+disabled.includes(method),"PATCH")}>{disabled.includes(method)?"启用动作":"停用动作"}</button></div></> : <Empty>未发现工具，请返回检查连接。</Empty>}</>}
++            {!employee&&<button onClick={()=>call("/mcp/"+conn.id+"/tools/"+encodeURIComponent(method)+q+"&enabled="+disabled.includes(method),"PATCH")}>{disabled.includes(method)?"启用动作":"停用动作"}</button>}</div></> : <Empty>未发现工具，请返回检查连接。</Empty>}</>}
+           {step===3 && method && (
+             <form
+               className="form-grid" key={editing?.id || method}
+diff --git a/web/app/desktop-dialog.tsx b/web/app/desktop-dialog.tsx
+new file mode 100644
+index 0000000..88812d0
+--- /dev/null
++++ b/web/app/desktop-dialog.tsx
+@@ -0,0 +1,72 @@
++"use client";
++import {
++  createContext,
++  useContext,
++  useEffect,
++  useRef,
++  type ReactNode,
++} from "react";
++import { X } from "lucide-react";
++
++export const DesktopNotice = createContext("");
++
++export function Dialog({
++  title,
++  close,
++  children,
++  wide = false,
++  closeButton = true,
++}: {
++  title: string;
++  close: () => void;
++  children: ReactNode;
++  wide?: boolean;
++  closeButton?: boolean;
++}) {
++  const notice = useContext(DesktopNotice);
++  const ref = useRef<HTMLDialogElement>(null);
++  useEffect(() => {
++    const d = ref.current;
++    d?.showModal();
++    return () => d?.close();
++  }, []);
++  return (
++    <dialog
++      ref={ref}
++      className={"desktop-dialog" + (wide ? " wide" : "")}
++      aria-label={title}
++      onCancel={(event) => {
++        event.preventDefault();
++        close();
++      }}
++      onClick={(event) => {
++        if (event.target === ref.current) {
++          const r = ref.current!.getBoundingClientRect();
++          if (
++            event.clientX < r.left ||
++            event.clientX > r.right ||
++            event.clientY < r.top ||
++            event.clientY > r.bottom
++          )
++            close();
++        }
++      }}
++    >
++      <header>
++        <h2>{title}</h2>
++        {closeButton && (
++          <button
++            type="button"
++            className="icon"
++            aria-label="关闭"
++            onClick={close}
++          >
++            <X size={17} />
++          </button>
++        )}
++      </header>
++      {notice && <p role="alert">{notice}</p>}
++      {children}
++    </dialog>
++  );
++}
+diff --git a/web/app/desktop.css b/web/app/desktop.css
+new file mode 100644
+index 0000000..56a3079
+--- /dev/null
++++ b/web/app/desktop.css
+@@ -0,0 +1,611 @@
++/* Desktop workspace tokens. Keep translucent surfaces outside the reading pane. */
++.desktop-shell {
++  --surface: #fff;
++  --background: #fafafa;
++  --soft: #f1f1f4;
++  --sidebar: #f4f4f6;
++  --line: #dedee4;
++  --ink: #20212a;
++  --muted: #60616e;
++  --primary: #5550aa;
++  --primary-dark: #413e84;
++  --on-primary: #fff;
++  --accent: #e9e8f5;
++  --glass: rgba(244, 244, 247, 0.89);
++  --dialog-shadow: 0 16px 70px #16131d24;
++  --radius: 16px;
++  --control-radius: 10px;
++  --s8: 32px;
++  grid-template-columns: var(--desk-width, 258px) minmax(0, 1fr);
++  min-width: 980px;
++  height: 100dvh;
++  min-height: 560px;
++  overflow: hidden;
++  background: var(--surface);
++  font:
++    14px/1.55 -apple-system,
++    BlinkMacSystemFont,
++    "Segoe UI",
++    "PingFang SC",
++    "Microsoft YaHei",
++    sans-serif;
++}
++.desktop-shell[data-theme="dark"] {
++  --surface: #202125;
++  --background: #1c1d21;
++  --soft: #303137;
++  --sidebar: #25252a;
++  --line: #42434a;
++  --ink: #f2f2f5;
++  --muted: #b4b4bf;
++  --primary: #b5afff;
++  --primary-dark: #c8c4ff;
++  --on-primary: #25223c;
++  --accent: #383647;
++  --glass: rgba(39, 39, 45, 0.92);
++  --dialog-shadow: 0 16px 70px #0006;
++}
++.desktop-shell[data-font="large"] {
++  font-size: 16px;
++}
++.desktop-shell button {
++  font: inherit;
++  font-weight: 520;
++  border-radius: var(--control-radius);
++  transition:
++    background 150ms,
++    color 150ms;
++}
++.desktop-shell h1,
++.desktop-shell h2,
++.desktop-shell h3,
++.desktop-shell p {
++  margin: 0;
++}
++.desktop-shell h1 {
++  font-size: 21px;
++  letter-spacing: -0.025em;
++}
++.desktop-shell h2 {
++  font-size: 18px;
++}
++.desktop-shell h3 {
++  font-size: 15px;
++}
++.desktop-shell small {
++  font-size: 12px;
++  color: var(--muted);
++}
++.desktop-shell :is(input, select, textarea) {
++  border-radius: var(--control-radius);
++  font: inherit;
++}
++.desktop-shell :is(.desk-rail, .chat-head, .desktop-dialog) {
++  background: var(--sidebar);
++}
++@supports (backdrop-filter: blur(16px)) {
++  .desktop-shell :is(.desk-rail, .chat-head, .desktop-dialog) {
++    background: var(--glass);
++    backdrop-filter: blur(18px);
++  }
++}
++@media (prefers-reduced-transparency: reduce) {
++  .desktop-shell :is(.desk-rail, .chat-head, .desktop-dialog) {
++    background: var(--sidebar);
++    backdrop-filter: none;
++  }
++}
++@media (prefers-reduced-motion: reduce) {
++  .desktop-shell *,
++  .desktop-shell *::after {
++    transition: none !important;
++    animation: none !important;
++    scroll-behavior: auto !important;
++  }
++}
++.desktop-shell :focus-visible {
++  outline: 2px solid var(--primary);
++  outline-offset: 2px;
++}
++.desk-rail {
++  display: flex;
++  flex-direction: column;
++  padding: 24px 14px 16px;
++  position: relative;
++  border-right: 1px solid var(--line);
++  min-height: 0;
++}
++.rail-top,
++.rail-caption,
++.chat-head,
++.section-head,
++.desktop-dialog header,
++.desktop-dialog footer,
++.history-row,
++.who,
++.wordmark,
++.rail-space,
++.agent-entry,
++.rail-bottom button {
++  display: flex;
++  align-items: center;
++}
++.rail-top,
++.rail-caption,
++.chat-head,
++.desktop-dialog header {
++  justify-content: space-between;
++}
++.wordmark {
++  gap: 10px;
++  letter-spacing: 0.02em;
++  font-size: 18px;
++}
++.wordmark svg {
++  background: var(--ink);
++  color: var(--surface);
++  width: 32px;
++  height: 32px;
++  padding: 6px;
++  border-radius: 10px;
++}
++.rail-top {
++  padding: 0 8px;
++}
++.desktop-shell .icon {
++  background: transparent;
++  border: 0;
++  width: 32px;
++  height: 32px;
++  padding: 0;
++}
++.desktop-shell .rail-space {
++  justify-content: start;
++  gap: 9px;
++  background: var(--surface);
++  min-height: 42px;
++  margin: 22px 2px 26px;
++  padding: 8px 10px;
++}
++.rail-space svg:last-child {
++  margin-left: auto;
++}
++.space-symbol {
++  display: grid;
++  place-items: center;
++  color: var(--muted);
++}
++.rail-caption {
++  padding: 0 6px 5px 12px;
++}
++.rail-caption h2 {
++  color: var(--muted);
++  font-size: 12px;
++  font-weight: 650;
++  letter-spacing: 0.05em;
++}
++.rail-agents {
++  flex: 1;
++  overflow: auto;
++  padding: 2px;
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++}
++.rail-agents > small {
++  padding: 8px 10px;
++}
++.desktop-shell .agent-entry,
++.desktop-shell .rail-bottom button {
++  width: 100%;
++  justify-content: start;
++  gap: 11px;
++  border: 0;
++  background: transparent;
++  text-align: left;
++  padding: 9px 10px;
++  min-height: 43px;
++}
++.desktop-shell .agent-entry:hover,
++.desktop-shell .rail-bottom button:hover {
++  background: var(--soft);
++}
++.desktop-shell .agent-entry[aria-current],
++.desktop-shell .rail-bottom button[aria-current] {
++  background: var(--accent);
++}
++.agent-entry > span:nth-child(2),
++.rail-space > span:nth-child(2) {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  min-width: 0;
++}
++.desk-avatar,
++.welcome-avatar {
++  display: inline-grid;
++  place-items: center;
++  border-radius: 10px;
++  font-weight: 650;
++  flex: none;
++  background: #e8e6f5;
++  color: #585079;
++}
++.desk-avatar {
++  width: 32px;
++  height: 32px;
++}
++.desk-avatar.sage {
++  background: #dceae2;
++  color: #365e4b;
++}
++.desk-avatar.clay {
++  background: #f3e4d9;
++  color: #77553e;
++}
++.desk-avatar.blue {
++  background: #e0e9f4;
++  color: #415a78;
++}
++.desk-avatar.rose {
++  background: #f1e2e9;
++  color: #7c4c63;
++}
++.working-dot {
++  background: #3d9362;
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  margin-left: auto;
++}
++.rail-bottom {
++  border-top: 1px solid var(--line);
++  padding-top: 12px;
++  margin-top: 12px;
++}
++.rail-bottom svg {
++  color: var(--muted);
++}
++.rail-resize {
++  position: absolute;
++  inset: 0 -3px 0 auto;
++  width: 6px;
++  cursor: col-resize;
++  touch-action: none;
++  z-index: 3;
++}
++.desk-main {
++  min-width: 0;
++  min-height: 0;
++  position: relative;
++  display: flex;
++  flex-direction: column;
++  overflow: hidden;
++  background: var(--surface);
++}
++.desktop-shell .chat-head {
++  min-height: 76px;
++  padding: 12px 30px;
++  background: var(--surface);
++  border-bottom: 1px solid var(--line);
++}
++.who {
++  gap: 12px;
++}
++.who .desk-avatar {
++  width: 36px;
++  height: 36px;
++}
++.who h1 {
++  font-size: 18px;
++}
++.chat-head .toolbar {
++  margin: 0;
++}
++.chat-head button {
++  background: transparent;
++  border: 0;
++  color: var(--muted);
++}
++.scope-bar {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  padding: 8px 32px;
++  font-size: 12px;
++  color: var(--muted);
++}
++.scope-bar label {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++.scope-bar select {
++  width: auto;
++  color: var(--ink);
++  border: 0;
++  background: none;
++  padding: 2px;
++  appearance: none;
++}
++.scope-bar > span {
++  border-left: 1px solid var(--line);
++  padding-left: 12px;
++}
++.chat-page .chat {
++  display: flex;
++  flex-direction: column;
++  flex: 1;
++  min-height: 0;
++  gap: 8px;
++  width: min(100% - 64px, 920px);
++  margin: 0 auto;
++  padding: 0 0 24px;
++}
++.chat-page .conversation {
++  display: flex;
++  flex: 1;
++  min-height: 0;
++  max-height: none;
++  overflow-y: auto;
++  gap: 16px;
++  padding: 16px 3px;
++  scrollbar-gutter: stable;
++}
++.chat-welcome,
++.welcome-space {
++  margin: auto;
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 12px;
++  text-align: center;
++}
++.welcome-avatar {
++  width: 60px;
++  height: 60px;
++  border-radius: 19px;
++  font-size: 26px;
++}
++.chat-welcome h2,
++.welcome-space h2 {
++  font-size: 24px;
++  letter-spacing: -0.03em;
++}
++.chat-welcome p,
++.welcome-space p {
++  color: var(--muted);
++}
++.starter-actions {
++  display: flex;
++  gap: 8px;
++  margin-top: 5px;
++}
++.starter-actions button {
++  font-size: 13px;
++}
++.chat-page .bubble {
++  max-width: 85%;
++  padding: 12px 16px;
++  color: var(--ink);
++  white-space: normal;
++  border-radius: 16px;
++  background: var(--soft);
++}
++.bubble p {
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++}
++.chat-page .bubble.human {
++  background: var(--accent);
++  color: var(--ink);
++}
++.msg-actions summary,
++.chat-more summary {
++  font-size: 12px;
++  color: var(--muted);
++  cursor: pointer;
++}
++.msg-actions {
++  margin-top: 4px;
++}
++.chat-page .composer {
++  padding: 12px 14px;
++  background: var(--background);
++  border: 1px solid var(--line);
++  border-radius: 18px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++.chat-page .composer textarea {
++  border: 0;
++  background: transparent;
++  resize: vertical;
++  min-height: 50px;
++  max-height: 22vh;
++  box-shadow: none;
++}
++.chat-page .composer .toolbar {
++  margin: 0;
++  gap: 8px;
++}
++.composer .attachment {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  color: var(--muted);
++  font-size: 13px;
++  cursor: pointer;
++}
++.composer .attachment input {
++  width: 1px;
++  height: 1px;
++  position: absolute;
++  opacity: 0;
++}
++.composer .attachment:focus-within {
++  outline: 2px solid var(--primary);
++}
++.desktop-shell .primary {
++  color: var(--on-primary);
++  border-color: transparent;
++  background: var(--primary);
++}
++.desktop-shell .primary:hover {
++  background: var(--primary-dark);
++}
++.section-head {
++  flex-direction: column;
++  align-items: start;
++  gap: 3px;
++  padding: 22px 32px 12px;
++}
++.desk-tabs {
++  display: flex;
++  gap: 4px;
++  flex-wrap: wrap;
++}
++.desk-tabs button {
++  border: 0;
++  background: transparent;
++  color: var(--muted);
++}
++.desk-tabs :is([aria-current="page"], [aria-pressed="true"]) {
++  background: var(--soft);
++  color: var(--ink);
++}
++.area-nav {
++  padding: 0 28px 14px;
++  border-bottom: 1px solid var(--line);
++}
++.section-body {
++  overflow: auto;
++  min-height: 0;
++  flex: 1;
++  padding: 24px 32px;
++  background: var(--background);
++}
++.section-body .card {
++  box-shadow: none;
++}
++.section-body .flow-grid {
++  position: relative;
++  display: block;
++}
++.section-body .canvas {
++  height: clamp(440px, 62vh, 820px);
++}
++.section-body .flow-side:not([hidden]) {
++  position: absolute;
++  right: 8px;
++  top: 8px;
++  bottom: 8px;
++  width: 320px;
++  overflow: auto;
++  background: var(--surface);
++  border: 1px solid var(--line);
++  border-radius: 16px;
++  padding: 16px;
++  box-shadow: var(--dialog-shadow);
++}
++.desktop-shell [hidden] {
++  display: none !important;
++}
++.desktop-shell .desktop-dialog {
++  width: min(440px, 80vw);
++  max-height: 82vh;
++  padding: 24px;
++  border: 1px solid var(--line);
++  border-radius: 18px;
++  color: var(--ink);
++  box-shadow: var(--dialog-shadow);
++  margin: auto;
++}
++.desktop-shell .desktop-dialog.wide {
++  width: min(740px, 80vw);
++}
++.desktop-dialog::backdrop {
++  background: #12121a44;
++}
++.desktop-dialog header {
++  margin-bottom: 18px;
++}
++.desktop-dialog footer {
++  justify-content: flex-end;
++  gap: 8px;
++  margin-top: 16px;
++}
++.desktop-dialog .desk-tabs {
++  margin-bottom: 16px;
++}
++.desktop-dialog .stack,
++.space-management .stack {
++  display: grid;
++  gap: 14px;
++}
++.desktop-dialog .field,
++.section-body .field {
++  min-width: 0;
++}
++.desktop-dialog .form-grid {
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++}
++.choice-list,
++.history-list {
++  display: grid;
++  gap: 4px;
++  max-height: 50vh;
++  overflow: auto;
++}
++.choice-list button,
++.history-row > button:first-child {
++  justify-content: flex-start;
++  text-align: left;
++}
++.history-row {
++  gap: 6px;
++}
++.history-row > button:first-child {
++  flex: 1;
++  white-space: normal;
++}
++.settings-split {
++  display: grid;
++  grid-template-columns: minmax(180px, 28%) minmax(0, 1fr);
++  gap: 24px;
++  margin-top: 16px;
++}
++.space-management code {
++  overflow-wrap: anywhere;
++}
++.settings-split .choice-list {
++  align-content: start;
++}
++.settings-split [aria-pressed="true"] {
++  background: var(--accent);
++}
++.desk-notice {
++  position: absolute;
++  right: 20px;
++  top: 12px;
++  z-index: 6;
++  padding: 8px 12px;
++  border: 1px solid var(--line);
++  border-radius: 12px;
++  background: var(--surface);
++  box-shadow: var(--dialog-shadow);
++}
++.desk-notice button {
++  margin-left: 8px;
++}
++.desk-empty {
++  padding: 40px;
++  text-align: center;
++}
++.desktop-shell .advanced {
++  grid-column: 1/-1;
++}
++.desktop-shell .advanced[open] > .field {
++  margin: 10px 0;
++}
+diff --git a/web/app/employee-desk.tsx b/web/app/employee-desk.tsx
+new file mode 100644
+index 0000000..dbc1131
+--- /dev/null
++++ b/web/app/employee-desk.tsx
+@@ -0,0 +1,474 @@
++"use client";
++import { useState } from "react";
++import {
++  Clock3,
++  Settings2,
++  MessageSquarePlus,
++  ChevronDown,
++} from "lucide-react";
++import { Chat, Memory } from "./employees";
++import {
++  AgentSkills,
++  BuiltinPanel,
++  McpGuide,
++  RunHistory,
++  Overview,
++} from "./agent-capabilities";
++import { Artifacts } from "./tasks";
++import { Dialog } from "./desktop-dialog";
++import { Choices, Field, Row, useCall, useRows } from "./client";
++import type { Go } from "./page-types";
++
++export function Avatar({ agent }: { agent: Row }) {
++  const colors = ["iris", "sage", "clay", "blue", "rose"];
++  const index =
++    Array.from(agent.name || agent.id).reduce(
++      (n, c) => n + c.charCodeAt(0),
++      0,
++    ) % colors.length;
++  return (
++    <span className={"desk-avatar " + colors[index]}>
++      {String(agent.avatar || agent.name?.slice(0, 1) || "✦")}
++    </span>
++  );
++}
++
++export function CreateEmployee({ close, go }: { close: () => void; go: Go }) {
++  const models = useRows("/models");
++  const { call, busy } = useCall();
++  return (
++    <Dialog title="新建员工" close={close} closeButton={false}>
++      <form
++        className="stack"
++        onSubmit={async (e) => {
++          e.preventDefault();
++          const d = new FormData(e.currentTarget);
++          const row = await call("/agents", "POST", {
++            name: String(d.get("name")).trim(),
++            connection: d.get("model"),
++          });
++          if (row) {
++            close();
++            go("chat", row.id);
++          }
++        }}
++      >
++        <Field label="名称">
++          <input
++            autoFocus
++            name="name"
++            required
++            maxLength={120}
++            placeholder="员工名称"
++          />
++        </Field>
++        <Field label="模型">
++          <Choices
++            key={models.rows.map((r) => r.id).join()}
++            rows={models.rows}
++            name="model"
++            required
++            value={(models.rows.find((r) => r.default) || models.rows[0])?.id}
++          />
++        </Field>
++        {models.error && <p role="alert">{models.error}</p>}
++        {!models.loading && !models.rows.length && (
++          <a href="#models" onClick={close}>
++            前往模型服务添加连接
++          </a>
++        )}
++        <footer>
++          <button type="button" onClick={close}>
++            取消
++          </button>
++          <button className="primary" disabled={busy || !models.rows.length}>
++            创建
++          </button>
++        </footer>
++      </form>
++    </Dialog>
++  );
++}
++
++function EmployeeSettings({
++  agent,
++  project,
++  go,
++  close,
++}: {
++  agent: Row;
++  project: string;
++  go: Go;
++  close: () => void;
++}) {
++  const [tab, setTab] = useState("基本信息");
++  const { call, busy } = useCall();
++  const models = useRows("/models").rows;
++  const members = useRows("/projects/" + project + "/members", !!project).rows;
++  const canRead = members.some((m) => m.agent === agent.id && m.knowledge);
++  async function save(changes: object) {
++    return call("/agents/" + agent.id, "PUT", { ...agent, ...changes });
++  }
++  return (
++    <Dialog wide title={agent.name + "的设置"} close={close}>
++      <nav className="desk-tabs">
++        {["基本信息", "模型", "能力", "记忆", "管理"].map((t) => (
++          <button key={t} aria-pressed={t === tab} onClick={() => setTab(t)}>
++            {t}
++          </button>
++        ))}
++      </nav>
++      {["基本信息", "模型", "记忆"].includes(tab) && (
++        <form
++          className="stack"
++          key={tab + agent.id}
++          onSubmit={async (e) => {
++            e.preventDefault();
++            const d = new FormData(e.currentTarget);
++            const changes = Object.fromEntries(d);
++            if (
++              await save(
++                tab === "记忆"
++                  ? {
++                      memory: d.has("memory"),
++                      auto_memory: d.has("auto_memory"),
++                      memory_connection: d.get("memory_connection"),
++                    }
++                  : changes,
++              )
++            )
++              close();
++          }}
++        >
++          {tab === "基本信息" && (
++            <>
++              <div className="form-grid">
++                <Field label="名称">
++                  <input
++                    name="name"
++                    required
++                    maxLength={120}
++                    defaultValue={agent.name}
++                  />
++                </Field>
++                <Field label="头像文字或表情">
++                  <input
++                    name="avatar"
++                    maxLength={6}
++                    defaultValue={String(agent.avatar || "")}
++                  />
++                </Field>
++              </div>
++              <Field label="角色">
++                <input name="role" required defaultValue={agent.role} />
++              </Field>
++              {[
++                ["goal", "工作目标"],
++                ["boundaries", "职责边界"],
++                ["prompt", "系统提示词"],
++                ["skills", "已有技能描述"],
++              ].map(([k, l]) => (
++                <Field key={k} label={l}>
++                  <textarea name={k} defaultValue={String(agent[k] || "")} />
++                </Field>
++              ))}
++            </>
++          )}
++          {tab === "模型" && (
++            <>
++              <Field label="模型连接">
++                <Choices
++                  name="connection"
++                  value={String(agent.connection || "")}
++                  rows={models}
++                  empty="稍后指定"
++                />
++              </Field>
++              <p>模型参数可在系统设置中的模型服务调整。</p>
++            </>
++          )}
++          {tab === "记忆" && (
++            <>
++              <label>
++                <input
++                  name="memory"
++                  type="checkbox"
++                  defaultChecked={!!agent.memory}
++                />{" "}
++                检索私有记忆
++              </label>
++              <label>
++                <input
++                  name="auto_memory"
++                  type="checkbox"
++                  defaultChecked={!!agent.auto_memory}
++                />{" "}
++                自动保存运行结果
++              </label>
++              <Field label="记忆分析模型">
++                <Choices
++                  name="memory_connection"
++                  rows={models}
++                  value={String(agent.memory_connection || "")}
++                  empty="使用原交付结果"
++                />
++              </Field>
++            </>
++          )}
++          <footer>
++            <button disabled={busy} className="primary">
++              保存
++            </button>
++          </footer>
++        </form>
++      )}
++      {tab === "能力" && (
++        <div className="stack">
++          <BuiltinPanel agent={agent} project={project} />
++          <AgentSkills agent={agent} project={project} />
++          <McpGuide employee={agent} project={project} />
++        </div>
++      )}
++      {tab === "记忆" && (
++        <>
++          <Memory agent={agent.id} project={project} />
++          {project && canRead && (
++            <details>
++              <summary>项目共享知识</summary>
++              <Memory project={project} />
++            </details>
++          )}
++        </>
++      )}
++      {tab === "管理" && (
++        <div className="stack">
++          <div className="toolbar">
++            <button
++              disabled={busy}
++              onClick={() => save({ enabled: agent.enabled === false })}
++            >
++              {agent.enabled === false ? "启用员工" : "停用员工"}
++            </button>
++            <button
++              onClick={async () => {
++                const r = await call(
++                  "/agents/" + agent.id + "/duplicate",
++                  "POST",
++                );
++                if (r) {
++                  close();
++                  go("chat", r.id);
++                }
++              }}
++            >
++              复制员工
++            </button>
++            <button
++              className="danger"
++              disabled={busy}
++              onClick={async () => {
++                if (
++                  confirm(
++                    "删除 " +
++                      agent.name +
++                      " 并撤销项目成员关系？历史任务与审计记录保留。未结束的任务须先处理。",
++                  ) &&
++                  (await call("/agents/" + agent.id, "DELETE"))
++                ) {
++                  close();
++                  go("chat");
++                }
++              }}
++            >
++              删除员工
++            </button>
++          </div>
++          <Overview agent={agent} project={project} />
++          <RunHistory
++            agent={agent}
++            project={project}
++            onRun={(id) => {
++              close();
++              go("tasks", id);
++            }}
++          />
++          <details>
++            <summary>员工文件</summary>
++            <Artifacts agent={agent.id} project={project} />
++          </details>
++        </div>
++      )}
++    </Dialog>
++  );
++}
++
++export function EmployeeDesk({
++  agent,
++  company,
++  go,
++  initialProject,
++}: {
++  agent: Row;
++  company: string;
++  go: Go;
++  initialProject: string | null;
++}) {
++  const prefix = "desk.selection." + company + "." + agent.id;
++  const [project, setProject] = useState(
++    () => initialProject || sessionStorage.getItem(prefix) || "",
++  );
++  const [selected, pick] = useState(
++    () => sessionStorage.getItem(prefix + "." + project) || "",
++  );
++  const [panel, setPanel] = useState("");
++  const { call, busy } = useCall();
++  const projects = useRows("/projects").rows;
++  const team = useRows("/projects/" + project + "/members", !!project);
++  const conversations = useRows(
++    "/conversations?agent=" + agent.id + "&project=" + project,
++  );
++  const active =
++    conversations.rows.find((c) => c.id === selected) ||
++    conversations.rows.at(-1);
++  function choose(id: string) {
++    sessionStorage.setItem(prefix + "." + project, id);
++    pick(id);
++  }
++  const goRun = (id: string) => go("tasks", id);
++  return (
++    <>
++      <header className="chat-head">
++        <div className="who">
++          <Avatar agent={agent} />
++          <div>
++            <h1>{agent.name}</h1>
++            <small>{agent.role || "AI 助手"}</small>
++          </div>
++        </div>
++        <div className="toolbar">
++          <button onClick={() => setPanel("history")}>
++            <Clock3 size={16} />
++            会话历史
++          </button>
++          <button aria-label="员工设置" onClick={() => setPanel("settings")}>
++            <Settings2 size={16} />
++            设置
++          </button>
++        </div>
++      </header>
++      <div className="scope-bar">
++        <label>
++          会话范围{" "}
++          <select
++            aria-label="会话范围"
++            value={project}
++            onChange={(e) => {
++              const id = e.target.value;
++              sessionStorage.setItem(prefix, id);
++              setProject(id);
++              pick(sessionStorage.getItem(prefix + "." + id) || "");
++            }}
++          >
++            <option value="">个人工作区</option>
++            {projects.map((p) => (
++              <option key={p.id} value={p.id}>
++                {p.name}
++              </option>
++            ))}
++          </select>
++          <ChevronDown size={12} />
++        </label>
++        {active && <span>{active.name}</span>}
++      </div>
++      {conversations.error ? (
++        <p role="alert">{conversations.error}</p>
++      ) : conversations.loading ? (
++        <p className="desk-empty">正在读取会话…</p>
++      ) : agent.enabled === false ? (
++        <p className="desk-empty">员工已停用。可在员工设置中重新启用。</p>
++      ) : project && !team.rows.some((m) => m.agent === agent.id) ? (
++        <p className="desk-empty">请先在项目的团队权限中添加这位员工。</p>
++      ) : (
++        <Chat
++          key={project + ":" + (active?.id || "new")}
++          current={active || { id: "", agent: agent.id, project }}
++          employee={agent}
++          onRun={goRun}
++          onFork={choose}
++        />
++      )}
++      {panel === "settings" && (
++        <EmployeeSettings
++          agent={agent}
++          go={go}
++          project={project}
++          close={() => setPanel("")}
++        />
++      )}
++      {panel === "history" && (
++        <Dialog title="会话历史" close={() => setPanel("")}>
++          <div className="history-list">
++            {conversations.rows
++              .slice()
++              .reverse()
++              .map((c) => (
++                <div className="history-row" key={c.id}>
++                  <button
++                    onClick={() => {
++                      choose(c.id);
++                      setPanel("");
++                    }}
++                  >
++                    {c.name}
++                  </button>
++                  <button
++                    onClick={async () => {
++                      const name = prompt("会话名称", c.name)?.trim();
++                      if (name)
++                        await call("/conversations/" + c.id, "PATCH", {
++                          name,
++                          agent: agent.id,
++                          project,
++                        });
++                    }}
++                  >
++                    重命名
++                  </button>
++                  <button
++                    className="danger"
++                    onClick={async () => {
++                      if (confirm("删除此会话及聊天记录？任务和交付记录保留。"))
++                        await call("/conversations/" + c.id, "DELETE");
++                    }}
++                  >
++                    删除
++                  </button>
++                </div>
++              ))}
++          </div>
++          {!active && <p>还没有会话。</p>}
++          <footer>
++            <button
++              className="primary"
++              disabled={busy}
++              onClick={async () => {
++                const r = await call("/conversations", "POST", {
++                  agent: agent.id,
++                  project,
++                  name: "新会话",
++                });
++                if (r) {
++                  choose(r.id);
++                  setPanel("");
++                }
++              }}
++            >
++              <MessageSquarePlus size={16} />
++              新会话
++            </button>
++          </footer>
++        </Dialog>
++      )}
++    </>
++  );
++}
+diff --git a/web/app/employees.tsx b/web/app/employees.tsx
+index ed02e77..aec573d 100644
+--- a/web/app/employees.tsx
++++ b/web/app/employees.tsx
+@@ -1,180 +1,76 @@
+ "use client";
+ import { Button } from "../components/ui/button";
+-import { useEffect, useState, type FormEvent } from "react";
+-import { Bot, Copy, KeyRound, MessageSquarePlus, Paperclip, Plus, Send, Trash2, Wrench } from "lucide-react";
++import { useEffect, useRef, useState, type FormEvent } from "react";
++import { ArrowUp, MessageCircle, KeyRound, Paperclip, Plus, Wrench } from "lucide-react";
+ import { Choices, date, Empty, Field, fields, list, limits, Limits, number, useResource, Row, selected, Status, string, Title, useCall, useRows } from "./client";
++import {stageName} from "./operations";
+ import { Artifacts, readStream } from "./tasks";
+ 
+-import { AgentSkills, BuiltinPanel, McpGuide, Overview, RunHistory } from "./agent-capabilities";
++import { McpGuide } from "./agent-capabilities";
+ 
+-export function Employees({ initial, onRun }: { initial: string; onRun: (id: string) => void }) {
+-  const [employeeId, query] = initial.split("?");
+-  const preset = new URLSearchParams(query);
+-  const rosterProject = preset.get("project") || "";
+-  const [id, setId] = useState(employeeId);
+-  const [search, setSearch] = useState("");
+-  const [roleFilter,setRoleFilter]=useState("");
+-  const [onlyFavorites,setOnlyFavorites]=useState(false);
+-  const [layout,setLayout]=useState<"cards"|"list">("cards");
+-  const [stateFilter,setStateFilter]=useState(preset.get("state") === "running" ? "执行中" : "");
+-  const directory=useRows("/team-directory",true,5000).rows;
+-  const models=useRows("/models").rows;
+-  const [shown,setShown]=useState(36);
+-  const [favorites,setFavorites]=useState<string[]>([]);
+-  const favoriteKey=()=> "desk.favorites."+ (sessionStorage.getItem("desk.company")||"local");
+-  useEffect(()=>{try{setFavorites(JSON.parse(localStorage.getItem(favoriteKey())||"[]"));}catch{setFavorites([]);}},[]);
+-  function favorite(id:string){const list=favorites.includes(id)?favorites.filter(i=>i!==id):[...favorites,id];setFavorites(list); localStorage.setItem(favoriteKey(),JSON.stringify(list));}
+-  const rosterScope = rosterProject ? "project=" + encodeURIComponent(rosterProject) : "all_projects=true";
+-  const roster = useRows("/runs?" + rosterScope + "&state=running", true, 4000).rows;
+-  const rosterMembers = useRows("/projects/" + encodeURIComponent(rosterProject) + "/members", !!rosterProject).rows;
+-  const memberIds = new Set(rosterMembers.map(member => member.agent));
+-  const [project, setProject] = useState("");
+-  const [conversation, setConversation] = useState("");
+-  const [editing, setEditing] = useState(false);
+-  const [tab, setTab] = useState("overview");
+-  const [manage,setManage]=useState(false);
+-  const [filters,setFilters]=useState(false);
+-  const {rows,error:employeeError,loading:employeeLoading}=useRows("/agents");
+-  const { rows: projects } = useRows("/projects");
+-  const { rows: members } = useRows(`/projects/${project}/members`, !!project);
+-  const working=new Set(roster.map(r=>r.agent));
+-  if (!rosterProject) {
+-    for (const entry of directory) if (entry.current) working.add(entry.id);
+-  }
+-  const activity=(r:Row)=>r.enabled===false?"已停用":working.has(r.id)?"执行中":"待命";
+-  const visible = rows.filter(r=>(!rosterProject || memberIds.has(r.id)) && (!stateFilter || (stateFilter==="执行中" ? working.has(r.id) : activity(r)===stateFilter))&&(!roleFilter||r.role===roleFilter)&&(!onlyFavorites||favorites.includes(r.id))&&(r.name+" "+r.role).toLowerCase().includes(search.toLowerCase()));
+-  const agent = rows.find(item => item.id === id);
+-  const { rows: conversations } = useRows(`/conversations?agent=${id}&project=${project}`, !!agent);
+-  const active = conversations.find(row => row.id === conversation) || conversations.at(-1);
+-  const { call } = useCall();
+-  function pick(next: string) {
+-    const params = new URLSearchParams(query);
+-    if (stateFilter === "执行中") params.set("state", "running");
+-    else params.delete("state");
+-    const suffix = params.size ? "?" + params : "";
+-    window.history.replaceState(null, "", "#employees" + (next || suffix ? "/" + next + suffix : ""));setId(next); setConversation(""); setProject(""); setEditing(false); setTab("overview");setManage(false); }
+-  return <>
+-    <Title title="AI 员工" detail="管理员工配置、独立会话和私有记忆。"><Button onClick={() => { pick(""); setEditing(true); }}><Plus size={17}/> 新建员工</Button></Title>
+-    {employeeError && <p role="alert">{employeeError}</p>}
+-    <div className={"split team-split"+(agent||editing?" has-detail":"")}>
+-      <aside className="card panel list-pane"><h2>员工目录</h2>{rosterProject && <small>项目范围 · {projects.find(p => p.id === rosterProject)?.name || "当前项目"}</small>}<input aria-label="搜索员工" value={search} onChange={e=>setSearch(e.target.value)} placeholder="搜索姓名或角色"/>
+-        {!agent&&!editing&&<><button className="mobile-filters" aria-expanded={filters} onClick={()=>setFilters(!filters)}>筛选（{[stateFilter,roleFilter,onlyFavorites].filter(Boolean).length}）</button><div className={"task-filters "+(filters?"expanded":"")}><div className="toolbar"><button aria-pressed={onlyFavorites} onClick={()=>setOnlyFavorites(!onlyFavorites)}>{onlyFavorites?"查看全部":"仅看收藏"}</button></div><Field label="状态过滤"><select value={stateFilter} onChange={e=>setStateFilter(e.target.value)}><option value="">全部状态</option>{["执行中","待命","已停用"].map(s=><option key={s}>{s}</option>)}</select></Field><Field label="角色"><select value={roleFilter} onChange={e=>setRoleFilter(e.target.value)}><option value="">全部角色</option>{[...new Set(rows.map(r=>r.role))].map(r=><option key={r}>{r}</option>)}</select></Field></div></>}
+-        {(agent||editing)&&visible.map(row => <button key={row.id} className={`item ${id === row.id ? "selected" : ""}`} onClick={() => pick(row.id)}>
+-          <span className="row-avatar"><Bot size={17}/></span><div><strong>{row.name}</strong><small>{row.role}{row.enabled === false ? " · 已停用" : ""}</small></div></button>)}
+-        {!rows.length && !employeeError && <Empty>{employeeLoading?"正在读取员工…":"工作区还没有员工，请先新建员工。"}</Empty>}
+-        {!!agent && !editing && tab==="chat" && <><h2 className="list-divider">会话</h2>
+-          {conversations.map(row => <button key={row.id} className={`item ${active?.id === row.id ? "selected" : ""}`}
+-            onClick={() => { setConversation(row.id); setTab("chat"); }}><strong>{row.name}</strong></button>)}
+-          <form className="inline" onSubmit={async e => {
+-            const data = fields(e);
+-            const result = await call("/conversations", "POST", { name: string(data, "name"), agent: agent.id, project });
+-            if (result) { setConversation(result.id); setTab("chat"); }
+-          }}><input aria-label="会话名称" name="name" placeholder="新会话名称" required/><button title="创建会话"><MessageSquarePlus size={17}/></button></form></>}
+-      </aside>
+-      <section className="card panel min-panel">
+-        {(agent||editing) && <button className="link" onClick={()=>pick("")}>返回员工目录</button>}
+-        {editing && <AgentForm key={agent?.id || "new"} agent={agent} onSave={(row,next) => {pick(row.id);if(next){setManage(true);setTab(next);}}} />}
+-        {!editing && !agent && <><div className="panel-title"><h2>团队名册</h2><small>{visible.length} 位员工</small></div><div className="segmented">{(["cards","list"] as const).map(v=><button key={v} aria-pressed={layout===v} onClick={()=>setLayout(v)}>{v==="cards"?"卡片":"列表"}</button>)}</div>
+-          <div className={"roster "+(layout==="list"?"roster-list":"")}>{visible.slice(0,shown).map(a=>{
+-            const entry=directory.find(r=>r.id===a.id);
+-            const current=entry?.current as Row|undefined, last=entry?.latest as Row|undefined;
+-            return <button className="person" key={a.id} onClick={()=>pick(a.id)}>
+-              <span className="row-avatar">{a.role?.slice(0,1)||"员"}</span><strong>{a.name}</strong><span>{a.role} · {activity(a)}</span>
+-              <small>{models.find(m=>m.id===a.connection)?.name||"未配置模型"}</small>
+-              <small>{(a.tools as string[]||[]).length} 项内置工具 · {Number(entry?.grants||0)} 项 MCP 授权 · {Number(entry?.bindings||0)} 项技能绑定</small>
+-              <small>{(entry?.projects as string[]||[]).join("、")||"个人工作区"}</small>
+-              {current?<small>执行中 · {current.title}</small>:last?<small>最近任务 · {last.title}</small>:null}</button>})}</div>{visible.length>shown&&<button onClick={()=>setShown(shown+36)}>显示更多员工</button>}{!visible.length&&<Empty>没有符合条件的员工</Empty>}</>}
+-        {!editing && agent && <>
+-          <div className="panel-title"><div><h2>{agent.name}</h2><p>{agent.role} · {projects.some(p=>p.leader===agent.id)?"项目负责人":"团队员工"} · {activity(agent)}</p><small>{String(agent.goal || "")}</small></div><div className="toolbar"><button aria-pressed={favorites.includes(agent.id)} onClick={()=>favorite(agent.id)}>{favorites.includes(agent.id)?"取消收藏":"收藏员工"}</button><button className="primary" disabled={agent.enabled===false} onClick={()=>onRun("new?agent="+id+"&project="+project)}>分配任务</button><button onClick={() => setEditing(true)}>编辑员工</button><button aria-expanded={manage} onClick={()=>{setManage(!manage);setTab(manage?"overview":"skills");}}>管理能力</button></div></div>
+-          <div className="toolbar">
+-            <select aria-label="会话范围" value={project} onChange={e => { setProject(e.target.value); setConversation(""); }}>
+-              <option value="">个人工作区</option>{projects.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+-            </select>
+-            <button aria-pressed={tab==="overview"} onClick={()=>{setTab("overview");setManage(false);}}>概览</button>
+-            <button aria-pressed={tab==="chat"} onClick={()=>{setTab("chat");setManage(false);}}>会话</button>
++export function Employees({initial}:{initial:string}) {
++  const query=new URLSearchParams(initial.split("?")[1]);
++  const project=query.get("project")||"";
++  const [search,setSearch]=useState("");
++  const [favoritesOnly,setFavoritesOnly]=useState(false);
++  const [stateFilter,setStateFilter]=useState(query.get("state")==="running"?"执行中":"");
++  const [view, setView] = useState("list");
++  const [role, setRole] = useState("");
++  const directory = useRows("/team-directory", true, 5000).rows;
++  const favoriteKey="desk.favorites."+(typeof window!=="undefined"?sessionStorage.getItem("desk.company")||"local":"local");
++  const [favorites,setFavorites]=useState<string[]>(()=>{try{return JSON.parse(localStorage.getItem(favoriteKey)||"[]");}catch{return [];}});
++  const {rows,error}=useRows("/agents");
++  const members=useRows("/projects/"+project+"/members",!!project).rows;
++  const running=useRows("/runs?state=running&"+(project?"project="+project:"all_projects=true"),true,4000).rows;
++  const filtered=rows.filter(a=>(!role || a.role === role) && (!project||members.some(m=>m.agent===a.id))&&(!stateFilter||stateFilter===(a.enabled===false?"已停用":running.some(r=>r.agent===a.id)?"执行中":"待命"))&&(!favoritesOnly||favorites.includes(a.id))&&(a.name+" "+a.role).includes(search));
++  return <section className="stack directory"><h2>员工目录</h2><small>{filtered.length} 位员工</small><div className="toolbar"><select aria-label="状态过滤" value={stateFilter} onChange={e=>setStateFilter(e.target.value)}><option value="">全部状态</option>{["执行中","待命","已停用"].map(x=><option key={x}>{x}</option>)}</select><input placeholder="搜索姓名或角色" aria-label="搜索员工" value={search} onChange={e=>setSearch(e.target.value)}/><button aria-pressed={favoritesOnly} onClick={()=>setFavoritesOnly(!favoritesOnly)}>仅看收藏</button></div>
++    <div className="toolbar">
++      <select aria-label="角色过滤" value={role} onChange={e=>setRole(e.target.value)}>
++        <option value="">全部角色</option>
++        {[...new Set(rows.map(a=>a.role).filter(Boolean))].map(r=><option key={r}>{r}</option>)}
++      </select>
++      {["list", "cards"].map(v=><button key={v} aria-pressed={view===v} onClick={()=>setView(v)}>{v==="list" ? "列表" : "卡片"}</button>)}
++    </div>
++    {error && <p role="alert">{error}</p>}
++    <div className={"roster "+(view==="list" ? "roster-list" : "")}>
++      {filtered.map(a=>{
++        const details=directory.find(d=>d.id===a.id);
++        const latest=(details?.current || details?.latest) as Row|undefined;
++        return <div className="item" key={a.id}>
++          <div><a href={"#chat/"+a.id+(project?"?project="+project:"")}>{a.name}</a>
++          <small>{a.role}</small>
++          {view==="cards" && <><small>{(details?.projects as string[] || []).join("、") || "个人工作区"}</small>
++            {latest && <small>{details?.current ? "执行中" : "最近任务"} · {latest.title}</small>}</>}
+           </div>
+-          {manage && <div className="area-tabs" aria-label="员工管理">{[["skills","Skills"],["tools","工具与 MCP"],["memory","记忆"],["permissions","项目权限"],["files","文件"],["runs","运行记录"]].map(([v,n])=><button key={v} aria-pressed={tab===v} onClick={()=>setTab(v)}>{n}</button>)}</div>}
+-          {project && !members.some(row => row.agent === agent.id) ? <Empty>请先在该项目中添加这位员工。</Empty> :
+-            tab==="overview"?<><Overview agent={agent} project={project}/><p>所属项目 · {(directory.find(d=>d.id===id)?.projects as string[]||[]).join("、")||"个人工作区"}</p><RecentDelivery id={id} project={project} onRun={onRun}/></>:
+-            tab==="permissions"?<div className="record">{project?<><p>通讯 · {members.find(m=>m.agent===id)?.communicate?"允许":"未授权"}　委派 · {members.find(m=>m.agent===id)?.delegate?"允许":"未授权"}</p><a href={"#projects/"+project}>管理项目成员权限</a></>:<p>选择项目查看此员工的成员权限。</p>}</div>:
+-            tab==="skills"?<AgentSkills key={id+project} agent={agent} project={project}/>:
+-            tab==="tools"?<><BuiltinPanel agent={agent} project={project}/><McpGuide key={id+project} employee={agent} project={project}/></>:
+-            tab==="runs"?<RunHistory key={id+project} agent={agent} project={project} onRun={onRun}/>:
+-            tab === "chat" ? active ? <Chat key={active.id} current={active} onRun={onRun} onFork={setConversation}/> : <Empty>在左侧为该范围创建会话。</Empty> :
+-            tab === "memory" ? <><Memory key={project + agent.id} project={project} agent={agent.id}/>{project&&members.some(m=>m.agent===id&&m.knowledge===true)&&<details><summary>当前项目共享知识</summary><Memory project={project}/></details>}</> : <Artifacts project={project} agent={agent.id}/>}
+-        </>}
+-      </section>
++          <button onClick={()=>{
++            const next=favorites.includes(a.id)?favorites.filter(id=>id!==a.id):[...favorites,a.id];
++            setFavorites(next);localStorage.setItem(favoriteKey,JSON.stringify(next));
++          }}>{favorites.includes(a.id)?"取消收藏":"收藏员工"}</button>
++        </div>;
++      })}
+     </div>
+-  </>;
+-}
+-
+-function RecentDelivery({id,project,onRun}:{id:string;project:string;onRun:(id:string)=>void}){
+-  const {rows,error,loading}=useRows("/runs?agent="+id+"&project="+project+"&limit=3",true,4000);
+-  return <section><h3>最近任务与交付</h3>{rows.map(r=><button key={r.id} className="item" onClick={()=>onRun(r.id)}><strong>{r.title}</strong><Status status={r.status}/></button>)}{!rows.length&&<p>{error|| (loading?"读取中…":"暂无任务，可为这位员工分配第一项任务。")}</p>}</section>;
++    {!filtered.length && <Empty>没有符合条件的员工</Empty>}</section>;
+ }
+ 
+-function AgentForm({ agent, onSave }: { agent?: Row; onSave: (row: Row, next?:string) => void }) {
+-  const models = useRows("/models").rows;
+-  
+-  const templates = useRows("/templates").rows;
+-  const [template, setTemplate] = useState("");
+-  const { call, busy } = useCall();
+-  const [stage,setStage]=useState(0);
+-  const [confirmation,setConfirmation]=useState("");
+-  const [capability,setCapability]=useState("");
+-  const stages=["基本信息","模型","初始能力","权限与预算","确认创建"];
+-  const seed = agent || templates.find(row => row.name === template);
+-  return <><div className="panel-title"><h2>{agent ? "员工设置" : "新建员工"}</h2>{agent && <div className="toolbar">
+-    <button onClick={async () => { const row = await call(`/agents/${agent.id}/duplicate`, "POST"); if (row) onSave(row); }}><Copy size={15}/>复制</button>
+-    <button className="danger" onClick={async () => { if (confirm("删除该员工？")) { const row = await call(`/agents/${agent.id}`, "DELETE"); if (row) onSave({ id: "" }); } }}><Trash2 size={15}/></button>
+-  </div>}</div>
+-  {!agent && <p role="status">{stage+1} / 5 · {stages[stage]}</p>}
+-  {!agent && stage===0 && <Field label="职业模板"><select value={template} onChange={e => setTemplate(e.target.value)}>
+-    <option value="">自定义</option>{templates.map(row => <option key={row.name}>{row.name}</option>)}</select></Field>}
+-  <form className="form-grid" key={template} onSubmit={async e => {
+-    const data = fields(e);
+-    if(!agent && stage<4){
+-      if(stage===3)setConfirmation([string(data,"name"),string(data,"role"),models.find(m=>m.id===string(data,"connection"))?.name || "稍后指定模型"].join(" · "));
+-      setStage(stage+1);return;
+-    }
+-    const payload = { name: string(data, "name"), role: string(data, "role"), goal: string(data, "goal"), prompt: string(data, "prompt"),
+-      boundaries: string(data, "boundaries"), skills: string(data, "skills"), connection: string(data, "connection"),
+-      enabled: agent?selected(data, "enabled"):true, memory: agent?selected(data, "memory"):true, auto_memory: selected(data, "auto_memory"), memory_connection: string(data,"memory_connection"), tools: agent?.tools||[], limits: limits(data) };
+-    const row = await call(agent ? `/agents/${agent.id}` : "/agents", agent ? "PUT" : "POST", payload);
+-    if (row) onSave(row,capability);
+-  }}>
+-    <div className="form-grid" hidden={!agent && stage!==0}>
+-    <Field label="姓名"><input name="name" required maxLength={120} defaultValue={seed?.name}/></Field>
+-    <Field label="职业角色"><input name="role" required maxLength={120} defaultValue={seed?.role}/></Field>
+-    <Field label="工作目标"><textarea name="goal" defaultValue={String(seed?.goal || "")}/></Field>
+-    {agent && <><Field label="职责边界"><textarea name="boundaries" defaultValue={String(seed?.boundaries || "")}/></Field>
+-    <Field label="旧版技能描述"><textarea name="skills" defaultValue={String(seed?.skills || "")}/></Field>
+-    <Field label="系统提示词"><textarea name="prompt" defaultValue={String(seed?.prompt || "")}/></Field>
+-    </>}</div><div hidden={!agent && stage!==1}><Field label="模型连接"><Choices name="connection" rows={models} empty="稍后指定模型" value={String(seed?.connection || "")}/></Field></div>
+-    {!agent && stage===2 && <Field label="创建后的下一步"><select value={capability} onChange={e=>setCapability(e.target.value)}><option value="">跳过，稍后配置</option><option value="skills">绑定已有 Skill</option><option value="tools">授权 MCP 工具</option></select></Field>}
+-    <div hidden={!agent && stage!==3}>{!agent&&<p>默认启用员工和私有记忆检索。项目权限在添加成员时配置。</p>}
+-    {agent&&<><label className="check"><input type="checkbox" name="enabled" defaultChecked={seed?.enabled !== false}/> 启用员工</label>
+-    <label className="check"><input type="checkbox" name="memory" defaultChecked={seed?.memory !== false}/> 允许检索私有记忆</label>
+-    <label className="check"><input type="checkbox" name="auto_memory" defaultChecked={!!seed?.auto_memory}/>自动保存私有运行结果</label>
+-    <Field label="记忆分析模型"><Choices name="memory_connection" rows={models} value={String(seed?.memory_connection||"")} empty="使用原交付结果"/></Field></>}
+-    <Limits value={seed?.limits}/></div>
+-    {!agent && stage===4 && <p><strong>{confirmation}</strong><br/>创建后可在员工详情继续添加工作方法、工具和项目权限。</p>}
+-    <div className="toolbar">{!agent&&stage>0&&<button type="button" onClick={()=>setStage(stage-1)}>上一步</button>}<Button disabled={busy}>{agent||stage===4?"保存员工":"下一步"}</Button></div>
+-  </form></>;
+-}
+-
+-function Chat({ current, onRun, onFork }: { current: Row; onRun: (id: string) => void; onFork: (id: string)=>void }) {
++export function Chat({ current, onRun, onFork, employee }: { current: Row; onRun: (id: string) => void; onFork: (id: string)=>void; employee?:Row }) {
++  const scope = "desk.draft."+[sessionStorage.getItem("desk.company")||"local",current.agent,current.project||"personal",current.id||"new"].join(".");
++  const sending=useRef(false);
++  const bottom=useRef<HTMLDivElement>(null);
++  const input=useRef<HTMLTextAreaElement>(null);
+   const [sharing, setSharing] = useState<Row>();
+   const [search, setSearch] = useState("");
+-  const [instruction, setInstruction] = useState("");
+-  const [attachments, setAttachments] = useState<string[]>([]);
++  const [instruction, setInstruction] = useState(()=>sessionStorage.getItem(scope)||"");
++  function edit(value:string){setInstruction(value);if(value)sessionStorage.setItem(scope,value);else sessionStorage.removeItem(scope);}
++  const [attachments, setAttachments] = useState<string[]>(()=>{try{return JSON.parse(sessionStorage.getItem(scope+".files")||"[]");}catch{return [];}});
++  useEffect(()=>{if(attachments.length)sessionStorage.setItem(scope+".files",JSON.stringify(attachments));else sessionStorage.removeItem(scope+".files");},[scope,attachments]);
+   const [draft, setDraft] = useState("");
+   const { call, busy, report } = useCall();
+-  const { rows } = useRows(`/conversations/${current.id}/chat?q=${encodeURIComponent(search)}`, true, 1000);
+-  const { rows: runs } = useRows(`/runs?project=${current.project || ""}&conversation=${current.id}`, true, 900);
++  const { rows } = useRows(`/conversations/${current.id}/chat?q=${encodeURIComponent(search)}`, !!current.id, 1000);
++  const { rows: runs } = useRows(`/runs?project=${current.project || ""}&conversation=${current.id}`, !!current.id, 900);
+   const { rows: files } = useRows(`/artifacts?project=${current.project || ""}&agent=${current.agent}`);
+   const recent = runs.find(r=>r.status==="running"||r.status==="approval"||r.status==="paused") || runs.filter(r=>r.status==="queued"||r.status==="waiting").at(-1) || runs[0];
+-  const live = !!recent && !["success", "failed", "cancelled"].includes(recent.status || "");
++  const progress=useRows("/runs/"+recent?.id+"/events?include_deltas=false",!!recent?.id,2000).rows;
++  const live = !!recent && !["success", "failed", "cancelled", "skipped"].includes(recent.status || "");
+   useEffect(() => {
+     if (!recent || !live) return;
+     const controller = new AbortController();
+@@ -186,25 +82,38 @@ function Chat({ current, onRun, onFork }: { current: Row; onRun: (id: string) =>
+     }).catch(err => { if (!controller.signal.aborted) report(err.message); });
+     return () => controller.abort();
+   }, [recent?.id, live, recent?.status, report]);
++  useEffect(()=>{bottom.current?.scrollIntoView({block:"nearest"});},[rows.length,draft]);
+   async function post(event: FormEvent<HTMLFormElement>) {
+     event.preventDefault();
+-    const result = await call("/runs", "POST", { title: instruction.slice(0, 55), queue_turn: live, instruction, agent: current.agent,
+-      project: current.project || "", conversation: current.id, attachments });
+-    if (result) { setInstruction(""); setAttachments([]); setDraft(""); }
++    if(sending.current || !instruction.trim())return;
++    sending.current=true;
++    try {
++      const conversation=current.id || (await call("/conversations","POST",{name:instruction.trim().slice(0,48),agent:current.agent,project:current.project||""}))?.id;
++      if(!conversation)return;
++      const result=await call("/runs","POST",{title:instruction.trim().slice(0,55),queue_turn:live,instruction,agent:current.agent,project:current.project||"",conversation,attachments});
++      if(result){sessionStorage.removeItem(scope);sessionStorage.removeItem(scope+".files");setInstruction("");setAttachments([]);setDraft("");}
++      else if(!current.id){const next=scope.slice(0,-3)+conversation;sessionStorage.setItem(next,instruction);sessionStorage.setItem(next+".files",JSON.stringify(attachments));}
++      if(!current.id)onFork(conversation);
++    }finally{sending.current=false;}
+   }
+   return <div className="chat">
+-    <input aria-label="搜索会话" placeholder="搜索历史消息" value={search} onChange={e => setSearch(e.target.value)}/>
+-    <ChatSummaries key={current.id} conversation={current.id} run={recent?.id}/>
+     <div className="conversation">
+-      {!rows.length && <Empty>发送消息开始会话。</Empty>}
+-      {rows.map(row => <div className={`bubble ${row.role === "user" ? "human" : "assistant"}`} key={row.id}><span>{row.role === "user" ? "你" : "员工"} · {date(row.created)}</span><p>{row.text}</p><button className="link" aria-pressed={!!row.pinned} onClick={() => call(`/conversations/${current.id}/chat/${row.id}/pin?pinned=${!row.pinned}`, "PUT")}>{row.pinned ? "取消置顶" : "置顶到上下文"}</button><button className="link" onClick={async()=>{const target=await call(`/conversations/${current.id}/chat/${row.id}/continue`,"POST");if(target)onFork(target.id);}}>引用到新会话</button><button className="link" onClick={() => setSharing(row)}>分享摘录</button></div>)}
++      {!rows.length&&!draft&&<div className="chat-welcome"><span className="welcome-avatar">{String(employee?.avatar||employee?.name?.slice(0,1)||"✦")}</span>
++      <h2>和{employee?.name||"员工"}开始对话</h2><p>发一条消息，或把一件事交给我。</p>
++      <div className="starter-actions">{["帮我梳理资料","一起制定计划"].map(t=><button key={t} onClick={()=>{edit(t+"：");input.current?.focus();}}><MessageCircle size={15}/>{t}</button>)}</div></div>}
++      {rows.map(row => <div className={`bubble ${row.role === "user" ? "human" : "assistant"}`} key={row.id}><span>{row.role === "user" ? "你" : "员工"} · {date(row.created)}</span><p>{row.text}</p><details className="msg-actions"><summary>消息操作</summary><button className="link" aria-pressed={!!row.pinned} onClick={() => call(`/conversations/${current.id}/chat/${row.id}/pin?pinned=${!row.pinned}`, "PUT")}>{row.pinned ? "取消置顶" : "置顶到上下文"}</button><button className="link" onClick={async()=>{const target=await call(`/conversations/${current.id}/chat/${row.id}/continue`,"POST");if(target)onFork(target.id);}}>引用到新会话</button><button className="link" onClick={() => setSharing(row)}>分享摘录</button></details></div>)}
+       {live && draft && <div className="bubble assistant"><span>员工回复</span><p>{draft}</p></div>}
+-    </div>
++    <div ref={bottom}/></div>
++    {current.id&&<details className="chat-more"><summary>检索与上下文</summary><input aria-label="搜索会话" placeholder="搜索历史消息" value={search} onChange={e=>setSearch(e.target.value)}/><ChatSummaries conversation={current.id} run={recent?.id}/></details>}
+     {sharing && <ShareExcerpt key={sharing.id} current={current} message={sharing} close={() => setSharing(undefined)}/>}
+-    {recent && <div className="toolbar"><Status status={recent.status}/><button onClick={() => onRun(recent.id)}>查看运行</button>
+-      {recent.status === "failed" && <small>{String(recent.error || "")}</small>}</div>}
++    {recent && <div className="run-strip"><div className="toolbar"><Status status={recent.status}/><button onClick={() => onRun(recent.id)}>{recent.status==="approval"?"处理审批":"查看执行进展"}</button>
++      {live&&<button disabled={busy} onClick={()=>call("/runs/"+recent.id+"/control/cancel","POST")}>取消任务</button>}
++      {recent.status==="failed"&&!recent.verification_required&&<button disabled={busy} onClick={()=>call("/runs/"+recent.id+"/control/retry","POST")}>重试</button>}
++      {recent.status === "failed" && <small>{String(recent.error || "")}</small>}</div>
++      {progress.length>0&&<details><summary>执行记录 · {progress.length}</summary>{progress.slice(-8).map(e=><p key={e.id}>{date(e.created)} · {stageName[String(e.kind)]||String(e.kind)} {typeof e.tool==="string"?e.tool:""}</p>)}</details>}
++      {files.some(f=>f.parent===recent.id)&&<Artifacts run={recent.id} project={current.project||""} allowUpload={false}/>}</div>}
+     <form onSubmit={post} className="composer">
+-      <textarea aria-label="消息" placeholder="输入消息…" value={instruction} onChange={event => setInstruction(event.target.value)} required maxLength={32000}/>
++      <textarea ref={input} aria-label="消息" placeholder="输入消息或下达任务…" value={instruction} onKeyDown={e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} onChange={event => edit(event.target.value)} required maxLength={32000}/>
+       <div className="toolbar">
+         <label className="attachment"><Paperclip size={16}/> 上传并引用<input type="file" onChange={async e => {
+           const file = e.target.files?.[0]; if (!file) return;
+@@ -217,7 +126,7 @@ function Chat({ current, onRun, onFork }: { current: Row; onRun: (id: string) =>
+           if (id) setAttachments(old => [...new Set([...old, id])]);
+         }}><option value="">引用已有文件</option>{files.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>}
+         {attachments.map(id => <button type="button" key={id} onClick={() => setAttachments(old => old.filter(item => item !== id))}>{files.find(row => row.id === id)?.name || "附件"} ×</button>)}
+-        <button className="primary push" disabled={busy || !instruction.trim()}><Send size={16}/>{live?"排队发送":"发送"}</button>
++        <button className="primary push" disabled={busy || !instruction.trim()}><ArrowUp size={16}/>{live?"排队发送":"发送"}</button>
+       </div>
+     </form>
+   </div>;
+@@ -363,7 +272,7 @@ function ModelConnection({ model, onSaved }: { model?: Row; onSaved: (id: string
+       {model && <button disabled={busy} onClick={async () => {
+         const result = await call<{ milliseconds: number }>(`/models/${model.id}/test`, "POST");
+         if (result) report(`模型连通，耗时 ${result.milliseconds} ms。`);
+-      }}>测试连接</button>}</div>
++      }}>测试连接</button>}</div>{model&&<div className="toolbar"><button disabled={busy||model.default===true} onClick={()=>call("/models/"+model.id+"/default","PUT")}>{model.default?"默认模型":"设为默认"}</button></div>}
+       <form className="form-grid" onSubmit={async e => {
+         const data = fields(e);
+         const modelId = selection === "custom" ? customId.trim() : selectedId;
+@@ -411,7 +320,7 @@ function ModelConnection({ model, onSaved }: { model?: Row; onSaved: (id: string
+         <Field label="Base URL"><input name="base_url" required type="url" value={baseUrl} onChange={e => setBaseUrl(e.target.value)}/></Field>
+         {provider === "compatible" && <small>使用中转站时，填写其 Chat Completions API 地址和中转站提供的模型 ID。</small>}
+         <Field label={model ? "替换 API Key（可留空）" : "API Key"}><input key={provider} name="api_key" type="password" autoComplete="new-password"/></Field>
+-        <Field label="单次上下文窗口（Token）"><input type="number" name="context_window" min={256} max={4000000} required defaultValue={Number(model?.context_window || 4096)}/></Field>
++        <details className="advanced"><summary>高级参数与预算</summary><Field label="单次上下文窗口（Token）"><input type="number" name="context_window" min={256} max={4000000} required defaultValue={Number(model?.context_window || 4096)}/></Field>
+         <Field label="单次输出预留（Token）"><input type="number" name="output_reserve" min={64} max={65536} required defaultValue={Number(model?.output_reserve || 512)}/></Field>
+         <Field label="输入单价（每百万 Token）"><input type="number" min="0" step="any" name="input_price" defaultValue={Number(model?.input_price || 0)}/></Field>
+         <Field label="缓存输入单价（可留空，每百万 Token）"><input type="number" min="0" step="any" name="cached_input_price" defaultValue={model?.cached_input_price==null?"":Number(model.cached_input_price)}/></Field>
+@@ -419,7 +328,7 @@ function ModelConnection({ model, onSaved }: { model?: Row; onSaved: (id: string
+         {!!model?.has_key && <label className="check"><input type="checkbox" name="clear_api_key"/>清除已保存的密钥</label>}
+         <Field label="结构化输出协议"><select name="structured_output" value={fixedFormat ? modelProviders[provider].format : format} disabled={fixedFormat} onChange={e => setFormat(e.target.value)}><option value="json_schema">{provider === "anthropic" ? "Claude 工具输入 Schema" : "JSON Schema"}</option><option value="json_object">JSON 对象（本地校验）</option></select></Field>
+         <label className="check"><input name="streaming" type="checkbox" defaultChecked={model?.streaming!==false}/>支持流式回复</label>
+-        <label className="check"><input type="checkbox" name="native_tools" defaultChecked={model?.native_tools===true}/>此模型支持原生工具调用</label><small>兼容模式下，模型提交动作建议，写入与外部调用须经审批。</small><Limits value={model?.limits}/>
++        <label className="check"><input type="checkbox" name="native_tools" defaultChecked={model?.native_tools===true}/>此模型支持原生工具调用</label><small>兼容模式下，模型提交动作建议，写入与外部调用须经审批。</small><Limits value={model?.limits}/></details>
+         <Button disabled={busy}>保存连接</Button>
+       </form>
+     </section>;
+@@ -442,7 +351,7 @@ export function ToolCenter() {
+ }
+ 
+ function ConsentPanel(){const rows=useRows("/tool-consents").rows.filter(r=>r.active),{call}=useCall();return rows.length?<section className="card panel"><h2>重复调用审批</h2>{rows.map(r=><div className="item" key={r.id}><strong>{String(r.tool)}</strong><small>{date(String(r.expires))} 到期</small><button onClick={()=>call("/tool-consents/"+r.id,"DELETE")}>撤回审批授权</button></div>)}</section>:null}
+-function Audit() {
++export function Audit() {
+   const { rows } = useRows("/audit", true, 3500);
+   return <section className="card panel audit"><h2>审计记录</h2>{rows.length ? rows.slice(-15).reverse().map(row =>
+     <details key={row.id} className="record"><summary>{date(row.created)} · {String(row.action)} · {String(row.target || "").slice(0, 8)}</summary><small>员工 {String(row.agent || "管理员").slice(0,8)} · 记录 {row.id.slice(0,8)}</small></details>) : <Empty>暂无审计记录。</Empty>}</section>;
+diff --git a/web/app/layout.tsx b/web/app/layout.tsx
+index 8780535..d536f6a 100644
+--- a/web/app/layout.tsx
++++ b/web/app/layout.tsx
+@@ -3,6 +3,7 @@ import "@xyflow/react/dist/style.css";
+ import "./design-tokens.css";
+ import "./style.css";
+ import "./workspace.css";
++import "./desktop.css";
+ 
+ export const metadata: Metadata = {
+   title: "协作台 · AI 团队工作空间",
+diff --git a/web/app/overview.tsx b/web/app/overview.tsx
+new file mode 100644
+index 0000000..dcb3a13
+--- /dev/null
++++ b/web/app/overview.tsx
+@@ -0,0 +1,185 @@
++"use client";
++import {useState} from "react";
++import {Button} from "../components/ui/button";
++import {Activity, ListTodo, ArrowRight} from "lucide-react";
++import {useOperations,stageName} from "./operations";
++import {Row, useRows, useResource, Status, statusText, date, Empty, Title} from "./client";
++import type {Go} from "./page-types";
++function attentionOrder(run: Row) {
++  if (run.status === "approval" || (run.status === "paused" && run.verification_required)) return 0;
++  if (run.status === "running") return 1;
++  if (run.status === "failed") return 2;
++  if (run.status === "queued" || run.status === "waiting") return 3;
++  return 4;
++}
++
++export function Overview({
++  go,
++  agents,
++  runs,
++  projects,
++  loading,
++  error,
++}: {
++  go: Go;
++  agents: Row[];
++  runs: Row[];
++  projects: Row[];
++  loading: boolean;
++  error?: string;
++}) {
++  const [filter, setFilter] = useState("全部");
++  const [projectId,setProjectId]=useState("*");
++  const scopedRuns=useRows("/runs?project="+projectId,projectId!=="*",4000);
++  const members=useRows("/projects/"+projectId+"/members",projectId!=="*");
++  if(projectId!=="*"){runs=scopedRuns.rows;agents=agents.filter(a=>members.rows.some(m=>m.agent===a.id));}
++  const taskScope=projectId==="*"?"":"?project="+encodeURIComponent(projectId);
++  function openDirectory(working = false) {
++    const params = new URLSearchParams();
++    if (projectId !== "*") params.set("project", projectId);
++    if (working) params.set("state", "running");
++    go("employees", "?" + params);
++  }
++  const active = runs.filter((r) =>
++    ["running", "waiting", "queued"].includes(r.status || ""),
++  );
++  const approvals = runs.filter((r) => r.status === "approval");
++  const executing = active.filter(run => run.status === "running");
++  const workingAgents = new Set(executing.map(run => run.agent).filter(Boolean));
++  const teamPreview = [...agents].sort((a, b) => Number(workingAgents.has(b.id)) - Number(workingAgents.has(a.id))).slice(0, 6);
++  const filtered = filter === "待审批" ? approvals : filter === "进行中" ? active
++    : [...runs].sort((a, b) => attentionOrder(a) - attentionOrder(b));
++  const summary=useResource<{days:{label:string;count:number}[];states:Record<string,number>}>("/workspace-summary", 4000);
++  const {data: ops, error: metricsError} = useOperations();
++  const logs=useRows("/telemetry?limit=8",true,4000);
++  const days=summary.data?.days||[];
++  const states=summary.data?.states||{};
++  const maximum = Math.max(1, ...days.map((d) => d.count));
++  const allProjects = projectId === "*";
++  const projectReady = !scopedRuns.loading && !scopedRuns.error;
++  const pending = allProjects ? summary.data && (states.approval || 0) : projectReady ? approvals.length : undefined;
++  const working = allProjects ? ops?.working : projectReady ? workingAgents.size : undefined;
++  const running = allProjects ? summary.data && (states.running || 0) : projectReady ? executing.length : undefined;
++  const summaryItems = [
++    { label: "团队员工", value: loading || members.loading ? undefined : agents.length, open: () => openDirectory() },
++    { label: "工作中员工", value: working, open: () => openDirectory(true) },
++    { label: "执行任务", value: running, open: () => go("tasks", "running" + taskScope) },
++    { label: "待审批", value: pending, attention: pending !== undefined && pending > 0, open: () => go("tasks", "approvals" + taskScope) },
++  ];
++  return (
++    <>
++      <Title
++        title="工作台"
++        detail={new Intl.DateTimeFormat("zh-CN", {
++          month: "long",
++          day: "numeric",
++          weekday: "long",
++        }).format(new Date())}
++      >
++        <select aria-label="工作台项目" value={projectId} onChange={e=>setProjectId(e.target.value)}><option value="*">全部项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
++        <Button onClick={() => go("tasks", projectId==="*"?"new":"new?project="+projectId)}>
++          分派任务 <ArrowRight size={16} />
++        </Button>
++      </Title>
++      {error && <div className="notice">{error}</div>}
++      {metricsError && <p role="alert" className="notice">运行指标暂时无法读取</p>}
++      <div className="metrics-strip home-summary" role="group" aria-label="团队运行摘要">
++        {summaryItems.map(({label, value, open, attention}) => (
++          <button type="button" key={label} onClick={open} className={attention ? "needs-attention" : undefined}>
++            <span>{label}</span><strong>{value ?? "…"}</strong>
++          </button>
++        ))}
++      </div>
++      {projectId==="*" && !!ops?.unknown_usage && <small>{ops.unknown_usage} 次调用的实际用量待确认</small>}
++      <div className="overview-grid">
++        <section className="card panel">
++          <div className="panel-title">
++            <h2>任务动态</h2>
++            <button className="link" onClick={() => go("tasks",taskScope)}>
++              查看全部 <ArrowRight size={14} />
++            </button>
++          </div>
++          <div className="segmented">
++            {["全部", "进行中", "待审批"].map((f) => (
++              <button
++                aria-pressed={filter === f}
++                key={f}
++                onClick={() => setFilter(f)}
++              >
++                {f}
++              </button>
++            ))}
++          </div>
++          {filtered.slice(0, 7).map((r) => (
++            <button
++              className="item"
++              key={r.id}
++              onClick={() => go("tasks", r.id)}
++            >
++              <span className="run-glyph">
++                <ListTodo size={16} />
++              </span>
++              <div>
++                <strong>{r.title}</strong>
++                <small>
++                  {agents.find((a) => a.id === r.agent)?.name || "工作流"} ·{" "}
++                  {date(r.created)}
++                </small>
++              </div>
++              <Status status={r.verification_required?"verification":r.status} />
++            </button>
++          ))}
++          {!filtered.length && (
++            <Empty>
++              {loading
++                ? "正在读取任务…"
++                : "当前没有" + (filter === "全部" ? "" : filter) + "任务"}
++            </Empty>
++          )}
++        </section>
++        <section className="card panel">
++          <div className="panel-title">
++            <h2>团队成员</h2>
++            <button className="link" onClick={() => openDirectory()}>
++              查看全部 <ArrowRight size={14} />
++            </button>
++          </div>
++          {teamPreview.map((a) => (
++            <button
++              className="item"
++              key={a.id}
++              onClick={() => go("employees", a.id)}
++            >
++              <span className="row-avatar">{a.role?.slice(0, 1) || "员"}</span>
++              <div>
++                <strong>{a.name}</strong>
++                <small>{a.role}</small>
++              </div>
++              <small>
++                {workingAgents.has(a.id)
++                  ? "执行中"
++                  : a.enabled === false
++                    ? "已停用"
++                    : "待命"}
++              </small>
++            </button>
++          ))}
++          {!agents.length && <Empty>当前范围还没有员工。<button className="link" onClick={()=>go("employees")}>打开员工目录</button></Empty>}
++        </section>
++        <section className="card panel">          <h2>近期交付</h2>{runs.filter(r=>r.status==="success").slice(0,3).map(r=><button className="item" key={r.id} onClick={()=>go("tasks",r.id)}><div>{r.title}</div><ArrowRight size={14}/></button>)}
++          {!runs.some(r=>r.status==="success")&&<Empty>暂无交付</Empty>}</section>
++        <section className="card panel"><div className="panel-title"><h2>工作空间活动</h2><button className="link" onClick={()=>go("health")}>系统状态</button></div>
++          {logs.rows.map(e=><button className="item" key={e.id} onClick={()=>go("tasks",String(e.run_id))}><div><strong>{stageName[String(e.kind)]||statusText[String(e.kind)]||"运行更新"}</strong><small>{runs.find(r=>r.id===e.run_id)?.title||String(e.run_id).slice(0,8)}</small></div><small>{date(String(e.timestamp))}</small></button>)}
++          {!logs.rows.length&&<Empty>{logs.error||"暂无活动"}</Empty>}</section>
++        <section className="card panel"><div className="panel-title"><h2>工作空间进展</h2><button className="link" onClick={()=>go("projects")}>{projects.length} 个项目</button></div>
++          <figure className="volume-chart"><figcaption>近 7 天新建任务</figcaption><div className="bar-chart">{days.map(d=><div key={d.label}><strong>{d.count}</strong><i style={{height:Math.max(2,50*d.count/maximum)}}/><small>{d.label}</small></div>)}</div></figure>
++</section>
++      </div>
++      <details className="advanced"><summary>运行诊断</summary>      <div className="duty-line"><button onClick={()=>go("health")}><Activity size={15}/>Worker · {!ops?"…":ops.worker_recent?"在线":ops?.worker_seen?"心跳延迟":"尚无心跳"}</button>
++        <button onClick={()=>go("tasks","failed")}>异常任务 {summary.data?states.failed||0:"…"}</button>
++        <button onClick={()=>go("models")}>模型连接 {ops ? ops.connections.model||0 : "…"}</button>
++        <button onClick={()=>go("tools")}>MCP 连接 {ops ? ops.connections.mcp||0 : "…"}</button></div>
++</details>
++    </>
++  );
++}
+diff --git a/web/app/page-types.ts b/web/app/page-types.ts
+new file mode 100644
+index 0000000..aa7700b
+--- /dev/null
++++ b/web/app/page-types.ts
+@@ -0,0 +1,15 @@
++export type PageName =
++  | "chat"
++  | "overview"
++  | "employees"
++  | "projects"
++  | "tasks"
++  | "workflows"
++  | "knowledge"
++  | "models"
++  | "tools"
++  | "skills"
++  | "spaces"
++  | "appearance"
++  | "health";
++export type Go = (page: PageName, key?: string) => void;
+diff --git a/web/app/page.tsx b/web/app/page.tsx
+index 10d96c6..c0c5cd2 100644
+--- a/web/app/page.tsx
++++ b/web/app/page.tsx
+@@ -1,509 +1,462 @@
+ "use client";
+-import { useOperations, stageName } from "./operations";
+-import { statusText } from "./client";
+-import {useResource} from "./client";
+-import { useEffect, useRef, useState } from "react";
++import { useEffect, useState, type CSSProperties } from "react";
+ import {
+-  Activity,
+-  ArrowRight,
+-  BookOpen,
+-  Bot,
++  ArrowUpRight,
++  AudioLines,
+   Check,
+   ChevronsUpDown,
+-  Command,
+   FolderKanban,
+-  GitFork,
+-  LayoutDashboard,
+   ListTodo,
+-  Moon,
+-  PanelLeftClose,
+-  PanelLeftOpen,
++  MessageCircle,
++  Plus,
+   Search,
+   Settings2,
+-  SlidersHorizontal,
+-  Sun,
+-  Wrench,
++  Users,
+ } from "lucide-react";
+-import {
+-  date,
+-  Empty,
+-  Provider,
+-  Row,
+-  Status,
+-  Title,
+-  useCall,
+-  useRows,
+-} from "./client";
+-import { Button } from "../components/ui/button";
+-import { SkillLibrary } from "./agent-capabilities";
++import { Provider, useRows } from "./client";
++import { Avatar, CreateEmployee, EmployeeDesk } from "./employee-desk";
++import { DesktopNotice, Dialog } from "./desktop-dialog";
+ import { Employees, Models, ToolCenter } from "./employees";
+-import { Projects } from "./projects";
+-import { Tasks } from "./tasks";
+-import { Workflows } from "./workflows";
+-import { KnowledgeDesk, Monitor } from "./workspace-views";
++import { SkillsArea, StageArea } from "./professional";
++import { Spaces } from "./spaces";
++import type { PageName, Go } from "./page-types";
+ 
+-const pages = [
+-  { id: "overview", label: "工作台", icon: LayoutDashboard },
+-  { id: "tasks", label: "任务工作台", icon: ListTodo },
+-  { id: "employees", label: "AI 员工", icon: Bot },
+-  { id: "projects", label: "项目与团队", icon: FolderKanban },
+-  { id: "workflows", label: "工作流", icon: GitFork },
+-  { id: "knowledge", label: "记忆与知识", icon: BookOpen },
+-  { id: "skills", label: "Skills 库", icon: BookOpen },
+-  { id: "tools", label: "工具中心", icon: Wrench },
+-  { id: "health", label: "系统状态", icon: Activity },
+-  { id: "models", label: "设置与模型", icon: Settings2 },
++const work = [
++  "projects",
++  "tasks",
++  "workflows",
++  "knowledge",
++  "overview",
++] as const;
++const settings = [
++  "models",
++  "tools",
++  "skills",
++  "spaces",
++  "appearance",
++  "health",
+ ] as const;
+-type PageName = (typeof pages)[number]["id"];
+-const areas: {label:string; icon:typeof Bot; items:[PageName,string,string?][]}[] = [
+-  {label:"工作台", icon:LayoutDashboard, items:[["overview","工作台"]]},
+-  {label:"AI 团队", icon:Bot, items:[["employees","员工"],["projects","项目"]]},
+-  {label:"任务与工作流", icon:ListTodo, items:[["tasks","任务列表"],["workflows","工作流"],["tasks","审批","approvals"],["tasks","交付","delivered"]]},
+-  {label:"知识与能力", icon:BookOpen, items:[["knowledge","记忆与知识"],["skills","Skills 库"],["tools","工具与 MCP"]]},
+-  {label:"系统设置", icon:Settings2, items:[["models","模型与预算"],["health","运行状态"]]},
+-];
+-type Go = (page: PageName, key?: string) => void;
+-function locationState(): [PageName, string] {
+-  const [page, key] = window.location.hash.slice(1).split("/");
+-  return [pages.find((p) => p.id === page)?.id || "overview", key || ""];
++const labels: Record<PageName, string> = {
++  chat: "对话",
++  overview: "概览",
++  employees: "员工目录",
++  projects: "项目",
++  tasks: "任务",
++  workflows: "工作流",
++  knowledge: "记忆与知识",
++  models: "模型服务",
++  tools: "工具与能力",
++  skills: "Skills 库",
++  spaces: "工作空间",
++  appearance: "外观",
++  health: "系统与用量",
++};
++function route(): [PageName, string] {
++  const hash = window.location.hash.slice(1),
++    split = hash.indexOf("/");
++  const key = split < 0 ? "" : hash.slice(split + 1),
++    page = split < 0 ? hash : hash.slice(0, split);
++  if (page === "employees" && !key.startsWith("?")) return ["chat", key];
++  return [page in labels ? (page as PageName) : "chat", key];
+ }
+ export default function Home() {
+   const [notice, setNotice] = useState("");
+   return (
+     <Provider report={setNotice}>
+-      <Workspace notice={notice} clear={() => setNotice("")} />
++      <DesktopNotice.Provider value={notice}>
++        <Desktop notice={notice} clear={() => setNotice("")} />
++      </DesktopNotice.Provider>
+     </Provider>
+   );
+ }
+-function Workspace({ notice, clear }: { notice: string; clear: () => void }) {
+-  const [[page, key], setLocation] = useState<[PageName, string]>([
+-    "overview",
+-    "",
+-  ]);
+-  const [dark, setDark] = useState(false),
+-    [compact, setCompact] = useState(false),
+-    [fold, setFold] = useState(false);
+-  const [search, setSearch] = useState(""),
+-    [company, setCompany] = useState("local");
+-  const [menuOpen,setMenuOpen]=useState(false);
+-  const area=areas.find(a=>a.items.some(([id])=>id===page)) || areas[0];
+-  const current=area.items.find(([id,,suffix])=>page===id && suffix===key.split("?")[0]) || area.items.find(([id])=>page===id)!;
+-  const palette = useRef<HTMLDialogElement>(null),
+-    switcher = useRef<HTMLDialogElement>(null);
+-  const agents = useRows("/agents"),
+-    runs = useRows("/runs?all_projects=true", true, 4000),
+-    projects = useRows("/projects");
+-  const spaces = useRows("/workspaces").rows;
+-  const { call } = useCall();
++function Desktop({ notice, clear }: { notice: string; clear: () => void }) {
++  const [[page, key], setRoute] = useState<[PageName, string]>(["chat", ""]);
++  const [company, setCompany] = useState("local"),
++    [panel, setPanel] = useState(""),
++    [search, setSearch] = useState("");
++  const [width, setWidth] = useState(258),
++    [theme, setTheme] = useState("system"),
++    [systemDark, setSystemDark] = useState(false),
++    [font, setFont] = useState("normal");
++  const [ready, setReady] = useState(false);
+   useEffect(() => {
+-    const restore = () => {setLocation(locationState());setMenuOpen(false);};
++    function restore() {
++      setRoute(route());
++      setPanel("");
++    }
+     restore();
+-    setDark(localStorage.getItem("desk.theme") === "dark");
+-    setCompact(localStorage.getItem("desk.density") === "compact");
+     setCompany(sessionStorage.getItem("desk.company") || "local");
++    setTheme(localStorage.getItem("desk.theme") || "system");
++    setFont(localStorage.getItem("desk.font") || "normal");
++    setWidth(
++      Math.max(
++        220,
++        Math.min(360, Number(localStorage.getItem("desk.width")) || 258),
++      ),
++    );
++    const media = matchMedia("(prefers-color-scheme: dark)");
++    const sync = () => setSystemDark(media.matches);
++    sync();
++    media.addEventListener("change", sync);
+     function shortcut(e: KeyboardEvent) {
+       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+         e.preventDefault();
+-        setSearch("");
+-        palette.current?.showModal();
++        setPanel("search");
+       }
+     }
+-    window.addEventListener("hashchange", restore);
+-    window.addEventListener("keydown", shortcut);
++    addEventListener("hashchange", restore);
++    addEventListener("keydown", shortcut);
++    setReady(true);
+     return () => {
+-      window.removeEventListener("hashchange", restore);
+-      window.removeEventListener("keydown", shortcut);
++      removeEventListener("hashchange", restore);
++      removeEventListener("keydown", shortcut);
++      media.removeEventListener("change", sync);
+     };
+   }, []);
+-  const go: Go = (target, id = "") => {
+-    setMenuOpen(false);
+-    location.hash = target + (id ? "/" + id : "");
+-    setLocation([target, id]);
+-    palette.current?.close();
++  const go: Go = (p, k = "") => {
++    setPanel("");
++    location.hash = p + (k ? "/" + k : "");
++    setRoute([p, k]);
+   };
+-  function changeCompany(id: string) {
++  function switchSpace(id: string) {
+     sessionStorage.setItem("desk.company", id);
+-    location.hash = "overview";
++    location.hash = "chat";
+     location.reload();
+   }
+-  const companyName =
+-    spaces.find((s) => s.id === company)?.name || "本地工作空间";
+-  const destinations = [
+-    ...pages.map((p) => ({
+-      title: p.label,
+-      group: "页面",
+-      open: () => go(p.id),
+-    })),
+-    ...agents.rows.map((a) => ({
+-      title: a.name || "",
+-      group: "员工",
+-      open: () => go("employees", a.id),
+-    })),
+-    ...runs.rows.map((r) => ({
+-      title: r.title || "",
+-      group: "任务",
+-      open: () => go("tasks", r.id),
+-    })),
+-  ];
++  const employees = useRows("/agents", ready),
++    spaces = useRows("/workspaces", ready);
++  useEffect(() => {
++    if (
++      ready &&
++      spaces.rows.length &&
++      !spaces.rows.some((s) => s.id === company)
++    )
++      switchSpace("local");
++  }, [ready, spaces.rows, company]);
++  const currentSpace =
++    spaces.rows.find((s) => s.id === company)?.name || "本地工作空间";
++  const searchRuns = useRows(
++    "/runs?all_projects=true&q=" + encodeURIComponent(search),
++    panel === "search" && search.trim().length > 0,
++  );
++  const running = useRows(
++    "/runs?all_projects=true&state=running",
++    ready,
++    4000,
++  ).rows;
++  const active =
++    employees.rows.find(
++      (a) =>
++        a.id ===
++        (key.split("?")[0] || sessionStorageSafe("desk.last." + company)),
++    ) || employees.rows[0];
++  function select(id: string) {
++    sessionStorage.setItem("desk.last." + company, id);
++    go("chat", id);
++  }
++  const isSettings = settings.some((p) => p === page);
++  function resize(value: number) {
++    const n = Math.max(220, Math.min(360, value));
++    setWidth(n);
++    localStorage.setItem("desk.width", String(n));
++  }
+   return (
+     <div
+-      className={"shell" + (fold ? " folded" : "")}
+-      data-theme={dark ? "dark" : "light"}
+-      data-density={compact ? "compact" : "comfortable"}
++      className="shell desktop-shell"
++      data-theme={
++        (theme === "system" ? systemDark : theme === "dark") ? "dark" : "light"
++      }
++      data-font={font}
++      style={{ "--desk-width": width + "px" } as CSSProperties}
+     >
+-      <aside className="sidebar">
+-        <div className="brand">
+-          <span className="brand-symbol" aria-hidden="true">
+-            <i />
+-            <i />
+-            <i />
+-          </span>
+-          <strong>协作台</strong>
++      <aside className="desk-rail">
++        <div className="rail-top">
++          <div className="wordmark">
++            <AudioLines size={21} />
++            <strong>协作台</strong>
++          </div>
++          <button
++            className="icon"
++            aria-label="搜索工作空间"
++            title="搜索（⌘ / Ctrl K）"
++            onClick={() => setPanel("search")}
++          >
++            <Search size={16} />
++          </button>
+         </div>
+-        <button
+-          className="space-switch"
+-          aria-label="切换公司工作空间"
+-          onClick={() => switcher.current?.showModal()}
+-        >
+-          <span className="space-letter">{companyName.slice(0, 1)}</span>
+-          <span>{companyName}</span>
++        <button className="rail-space" onClick={() => setPanel("switch")}>
++          <span className="space-symbol">
++            <FolderKanban size={17} />
++          </span>
++          <span>{currentSpace}</span>
+           <ChevronsUpDown size={14} />
+         </button>
+-        <button className="area-menu-toggle" aria-expanded={menuOpen} aria-controls="areas" onClick={()=>setMenuOpen(!menuOpen)}>工作区域 · {area.label}</button>
+-        <nav id="areas" aria-label="主导航" data-open={menuOpen}>
+-          {areas.map(item=><button key={item.label} title={item.label} aria-label={item.label}
+-            aria-current={area===item?"page":undefined} className={area===item?"nav-active":""}
+-            onClick={()=>go(item.items[0][0])}><item.icon size={18}/><span>{item.label}</span></button>)}
+-        </nav>
+-        <div className="sidebar-foot">
+-          <span className="avatar">管</span>
+-          <span>本地管理员</span>
+-          <button aria-label="折叠或展开导航" onClick={() => setFold(!fold)}>
+-            {fold ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
++        <div className="rail-caption">
++          <h2>AI 员工</h2>
++          <button
++            className="icon"
++            aria-label="新建员工"
++            onClick={() => setPanel("create")}
++          >
++            <Plus size={18} />
+           </button>
+         </div>
+-      </aside>
+-      <main className="main">
+-        <header className="topbar">
+-          <span>
+-            {companyName}
+-            <span className="slash">/</span>
+-            <strong>{area.label}{area.items.length>1 && " / "+current[1]}</strong>
+-          </span>
+-          <div className="top-right">
+-            <button
+-              className="search-launch"
+-              onClick={() => {
+-                setSearch("");
+-                palette.current?.showModal();
+-              }}
+-            >
+-              <Search size={15} />
+-              <span>搜索工作空间</span>
+-              <kbd>⌘ K</kbd>
+-            </button>
++        <nav className="rail-agents" aria-label="AI 员工">
++          {employees.rows.map((a) => (
+             <button
+-              aria-label="切换显示密度"
+-              aria-pressed={compact}
+-              onClick={() => {
+-                setCompact(!compact);
+-                localStorage.setItem(
+-                  "desk.density",
+-                  compact ? "comfortable" : "compact",
+-                );
+-              }}
++              key={a.id}
++              className="agent-entry"
++              aria-current={
++                active?.id === a.id && page === "chat" ? "page" : undefined
++              }
++              onClick={() => select(a.id)}
+             >
+-              <SlidersHorizontal size={16} />
++              <Avatar agent={a} />
++              <span>{a.name}</span>
++              {running.some((r) => r.agent === a.id) ? (
++                <i className="working-dot" title="执行中" />
++              ) : a.enabled === false ? (
++                <small>停用</small>
++              ) : null}
+             </button>
++          ))}
++          {employees.error && <p role="alert">{employees.error}</p>}
++          {!employees.rows.length && !employees.loading && (
++            <small>尚无员工</small>
++          )}
++        </nav>
++        <nav className="rail-bottom" aria-label="工作区域">
++          {(
++            [
++              ["projects", "项目", FolderKanban],
++              ["tasks", "任务与工作流", ListTodo],
++              ["models", "系统设置", Settings2],
++            ] as const
++          ).map(([p, t, Icon]) => (
+             <button
+-              aria-label="切换深浅主题"
+-              aria-pressed={dark}
+-              onClick={() => {
+-                setDark(!dark);
+-                localStorage.setItem("desk.theme", dark ? "light" : "dark");
+-              }}
++              key={p}
++              aria-current={
++                page === p || (p === "models" && isSettings)
++                  ? "page"
++                  : undefined
++              }
++              onClick={() => go(p)}
+             >
+-              {dark ? <Sun size={16} /> : <Moon size={16} />}
++              <Icon size={17} />
++              {t}
+             </button>
++          ))}
++        </nav>
++        <div
++          role="separator"
++          tabIndex={0}
++          aria-label="调整员工栏宽度"
++          aria-orientation="vertical"
++          aria-valuemin={220}
++          aria-valuemax={360}
++          aria-valuenow={width}
++          className="rail-resize"
++          onPointerDown={(e) => {
++            e.currentTarget.setPointerCapture(e.pointerId);
++          }}
++          onPointerMove={(e) => {
++            if (e.currentTarget.hasPointerCapture(e.pointerId))
++              resize(e.clientX);
++          }}
++          onKeyDown={(e) => {
++            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
++              e.preventDefault();
++              resize(width + (e.key === "ArrowRight" ? 8 : -8));
++            }
++          }}
++        />
++      </aside>
++      <main
++        className={
++          "desk-main " + (page === "chat" ? "chat-page" : "section-page")
++        }
++      >
++        {notice && !panel && (
++          <div className="desk-notice" role="alert">
++            {notice}
++            <button onClick={clear}>关闭</button>
+           </div>
+-        </header>
+-        <div className="content">
+-          {area.items.length>1 && <nav className="area-tabs" aria-label={area.label+"子导航"}>{area.items.map(item=><button key={item[1]} aria-current={item===current?"page":undefined} onClick={()=>go(item[0],item[2])}>{item[1]}</button>)}</nav>}
+-          {notice && (
+-            <div role="alert" className="notice">
+-              {notice}
+-              <button onClick={clear}>关闭</button>
+-            </div>
+-          )}
+-          {page === "overview" && (
+-            <Overview
++        )}
++        {page === "chat" ? (
++          active ? (
++            <EmployeeDesk
++              initialProject={new URLSearchParams(key.split("?")[1]).get(
++                "project",
++              )}
++              key={company + active.id}
++              agent={active}
++              company={company}
+               go={go}
+-              agents={agents.rows}
+-              runs={runs.rows}
+-              projects={projects.rows}
+-              loading={runs.loading}
+-              error={runs.error || agents.error || projects.error}
+             />
+-          )}
+-          {page === "employees" && (
+-            <Employees
+-              key={key}
+-              initial={key}
+-              onRun={(id) => go("tasks", id)}
+-            />
+-          )}
+-          {page === "projects" && <Projects key={key} initial={key}/>}
+-          {page === "tasks" && <Tasks key={key} initial={key} />}
+-          {page === "workflows" && (
+-            <Workflows onRun={(id) => go("tasks", id)} />
+-          )}
+-          {page === "tools" && <ToolCenter />}
+-          {page === "models" && <Models />}
+-          {page === "skills" && <SkillLibrary/>}
+-          {page === "knowledge" && <KnowledgeDesk />}
+-          {page === "health" && <Monitor />}
+-        </div>
++          ) : (
++            <>
++              <header className="chat-head">
++                <h1>对话</h1>
++              </header>
++              <div className="welcome-space">
++                <span className="welcome-avatar">
++                  <MessageCircle size={34} />
++                </span>
++                <h2>
++                  {employees.loading ? "正在读取员工" : "创建第一位 AI 员工"}
++                </h2>
++                <p>为员工起个名字，选择模型，即可开始对话。</p>
++                <button className="primary" onClick={() => setPanel("create")}>
++                  <Plus size={16} />
++                  新建员工
++                </button>
++              </div>
++            </>
++          )
++        ) : (
++          <>
++            <header className="section-head">
++              <small>{currentSpace}</small>
++              <h1>
++                {isSettings
++                  ? "系统设置"
++                  : page === "employees"
++                    ? "员工目录"
++                    : "项目与任务"}
++              </h1>
++            </header>
++            <nav className="desk-tabs area-nav" aria-label="页面导航">
++              {(isSettings ? settings : work).map((p) => (
++                <button
++                  key={p}
++                  aria-current={page === p ? "page" : undefined}
++                  onClick={() => go(p)}
++                >
++                  {p === "tasks" ? "任务列表" : labels[p]}
++                </button>
++              ))}
++            </nav>
++            <div className="section-body">
++              {page === "spaces" ? (
++                <Spaces company={company} switchSpace={switchSpace} />
++              ) : page === "appearance" ? (
++                <section className="stack">
++                  <h2>外观</h2>
++                  <label>
++                    主题{" "}
++                    <select
++                      value={theme}
++                      onChange={(e) => {
++                        setTheme(e.target.value);
++                        localStorage.setItem("desk.theme", e.target.value);
++                      }}
++                    >
++                      <option value="system">跟随系统</option>
++                      <option value="light">浅色</option>
++                      <option value="dark">深色</option>
++                    </select>
++                  </label>
++                  <label>
++                    字号{" "}
++                    <select
++                      value={font}
++                      onChange={(e) => {
++                        setFont(e.target.value);
++                        localStorage.setItem("desk.font", e.target.value);
++                      }}
++                    >
++                      <option value="normal">标准</option>
++                      <option value="large">大号</option>
++                    </select>
++                  </label>
++                </section>
++              ) : page === "models" ? (
++                <Models />
++              ) : page === "tools" ? (
++                <ToolCenter />
++              ) : page === "skills" ? (
++                <SkillsArea />
++              ) : page === "employees" ? (
++                <Employees initial={key} />
++              ) : (
++                <StageArea key={page + key} page={page} initial={key} go={go} />
++              )}
++            </div>
++          </>
++        )}
+       </main>
+-      <dialog ref={palette} aria-label="搜索工作空间">
+-        <div className="dialog-head">
+-          <Command size={18} />
+-          <input
+-            aria-label="搜索页面、员工或任务"
+-            placeholder="搜索页面、员工或任务"
+-            value={search}
+-            onChange={(e) => setSearch(e.target.value)}
+-          />
+-          <button onClick={() => palette.current?.close()}>关闭</button>
+-        </div>
+-        <div className="dialog-list">
+-          {destinations
+-            .filter((d) => d.title.toLowerCase().includes(search.toLowerCase()))
+-            .slice(0, 40)
+-            .map((d, i) => (
+-              <button key={i} className="item" onClick={d.open}>
+-                <div>{d.title}</div>
+-                <small>{d.group}</small>
+-              </button>
+-            ))}
+-          {!destinations.some((d) =>
+-            d.title.toLowerCase().includes(search.toLowerCase()),
+-          ) && <Empty>没有匹配项</Empty>}
+-        </div>
+-      </dialog>
+-      <dialog ref={switcher} aria-label="公司工作空间">
+-        <div className="panel-title">
+-          <h2>公司工作空间</h2>
+-          <button onClick={() => switcher.current?.close()}>关闭</button>
+-        </div>
+-        {spaces.map((s) => (
+-          <button
+-            key={s.id}
+-            className="item"
+-            onClick={() => changeCompany(s.id)}
+-          >
+-            <div>{s.name}</div>
+-            {company === s.id && <Check size={15} />}
+-          </button>
+-        ))}
+-        <form
+-          className="inline"
+-          onSubmit={async (e) => {
+-            e.preventDefault();
+-            const name = String(
+-              new FormData(e.currentTarget).get("name") || "",
+-            );
+-            const row = await call("/workspaces", "POST", { name });
+-            if (row) changeCompany(row.id);
++      {panel === "create" && (
++        <CreateEmployee
++          close={() => setPanel("")}
++          go={(p, k) => {
++            if (p === "chat" && k) select(k);
++            else go(p, k);
+           }}
+-        >
+-          <input
+-            name="name"
+-            aria-label="公司名称"
+-            placeholder="新公司名称"
+-            maxLength={120}
+-            required
+-          />
+-          <button>创建</button>
+-        </form>
+-      </dialog>
+-    </div>
+-  );
+-}
+-function attentionOrder(run: Row) {
+-  if (run.status === "approval" || (run.status === "paused" && run.verification_required)) return 0;
+-  if (run.status === "running") return 1;
+-  if (run.status === "failed") return 2;
+-  if (run.status === "queued" || run.status === "waiting") return 3;
+-  return 4;
+-}
+-
+-function Overview({
+-  go,
+-  agents,
+-  runs,
+-  projects,
+-  loading,
+-  error,
+-}: {
+-  go: Go;
+-  agents: Row[];
+-  runs: Row[];
+-  projects: Row[];
+-  loading: boolean;
+-  error?: string;
+-}) {
+-  const [filter, setFilter] = useState("全部");
+-  const [projectId,setProjectId]=useState("*");
+-  const scopedRuns=useRows("/runs?project="+projectId,projectId!=="*",4000);
+-  const members=useRows("/projects/"+projectId+"/members",projectId!=="*");
+-  if(projectId!=="*"){runs=scopedRuns.rows;agents=agents.filter(a=>members.rows.some(m=>m.agent===a.id));}
+-  const taskScope=projectId==="*"?"":"?project="+encodeURIComponent(projectId);
+-  function openDirectory(working = false) {
+-    const params = new URLSearchParams();
+-    if (projectId !== "*") params.set("project", projectId);
+-    if (working) params.set("state", "running");
+-    go("employees", params.size ? "?" + params : "");
+-  }
+-  const active = runs.filter((r) =>
+-    ["running", "waiting", "queued"].includes(r.status || ""),
+-  );
+-  const approvals = runs.filter((r) => r.status === "approval");
+-  const executing = active.filter(run => run.status === "running");
+-  const workingAgents = new Set(executing.map(run => run.agent).filter(Boolean));
+-  const teamPreview = [...agents].sort((a, b) => Number(workingAgents.has(b.id)) - Number(workingAgents.has(a.id))).slice(0, 6);
+-  const filtered = filter === "待审批" ? approvals : filter === "进行中" ? active
+-    : [...runs].sort((a, b) => attentionOrder(a) - attentionOrder(b));
+-  const summary=useResource<{days:{label:string;count:number}[];states:Record<string,number>}>("/workspace-summary", 4000);
+-  const {data: ops, error: metricsError} = useOperations();
+-  const logs=useRows("/telemetry?limit=8",true,4000);
+-  const days=summary.data?.days||[];
+-  const states=summary.data?.states||{};
+-  const maximum = Math.max(1, ...days.map((d) => d.count));
+-  const allProjects = projectId === "*";
+-  const projectReady = !scopedRuns.loading && !scopedRuns.error;
+-  const pending = allProjects ? summary.data && (states.approval || 0) : projectReady ? approvals.length : undefined;
+-  const working = allProjects ? ops?.working : projectReady ? workingAgents.size : undefined;
+-  const running = allProjects ? summary.data && (states.running || 0) : projectReady ? executing.length : undefined;
+-  const summaryItems = [
+-    { label: "团队员工", value: loading || members.loading ? undefined : agents.length, open: () => openDirectory() },
+-    { label: "工作中员工", value: working, open: () => openDirectory(true) },
+-    { label: "执行任务", value: running, open: () => go("tasks", "running" + taskScope) },
+-    { label: "待审批", value: pending, attention: pending !== undefined && pending > 0, open: () => go("tasks", "approvals" + taskScope) },
+-  ];
+-  return (
+-    <>
+-      <Title
+-        title="工作台"
+-        detail={new Intl.DateTimeFormat("zh-CN", {
+-          month: "long",
+-          day: "numeric",
+-          weekday: "long",
+-        }).format(new Date())}
+-      >
+-        <select aria-label="工作台项目" value={projectId} onChange={e=>setProjectId(e.target.value)}><option value="*">全部项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
+-        <Button onClick={() => go("tasks", projectId==="*"?"new":"new?project="+projectId)}>
+-          分派任务 <ArrowRight size={16} />
+-        </Button>
+-      </Title>
+-      {error && <div className="notice">{error}</div>}
+-      {metricsError && <p role="alert" className="notice">运行指标暂时无法读取</p>}
+-      <div className="metrics-strip home-summary" role="group" aria-label="团队运行摘要">
+-        {summaryItems.map(({label, value, open, attention}) => (
+-          <button type="button" key={label} onClick={open} className={attention ? "needs-attention" : undefined}>
+-            <span>{label}</span><strong>{value ?? "…"}</strong>
+-          </button>
+-        ))}
+-      </div>
+-      {projectId==="*" && !!ops?.unknown_usage && <small>{ops.unknown_usage} 次调用的实际用量待确认</small>}
+-      <div className="overview-grid">
+-        <section className="card panel">
+-          <div className="panel-title">
+-            <h2>任务动态</h2>
+-            <button className="link" onClick={() => go("tasks",taskScope)}>
+-              查看全部 <ArrowRight size={14} />
+-            </button>
+-          </div>
+-          <div className="segmented">
+-            {["全部", "进行中", "待审批"].map((f) => (
++        />
++      )}
++      {panel === "switch" && (
++        <Dialog title="切换工作空间" close={() => setPanel("")}>
++          <div className="choice-list">
++            {spaces.rows.map((s) => (
+               <button
+-                aria-pressed={filter === f}
+-                key={f}
+-                onClick={() => setFilter(f)}
++                key={s.id}
++                onClick={() =>
++                  s.id === company ? setPanel("") : switchSpace(s.id)
++                }
+               >
+-                {f}
++                <FolderKanban size={16} />
++                {s.name}
++                {s.id === company && <Check size={16} />}
+               </button>
+             ))}
+           </div>
+-          {filtered.slice(0, 7).map((r) => (
+-            <button
+-              className="item"
+-              key={r.id}
+-              onClick={() => go("tasks", r.id)}
+-            >
+-              <span className="run-glyph">
+-                <ListTodo size={16} />
+-              </span>
+-              <div>
+-                <strong>{r.title}</strong>
+-                <small>
+-                  {agents.find((a) => a.id === r.agent)?.name || "工作流"} ·{" "}
+-                  {date(r.created)}
+-                </small>
+-              </div>
+-              <Status status={r.verification_required?"verification":r.status} />
+-            </button>
+-          ))}
+-          {!filtered.length && (
+-            <Empty>
+-              {loading
+-                ? "正在读取任务…"
+-                : "当前没有" + (filter === "全部" ? "" : filter) + "任务"}
+-            </Empty>
+-          )}
+-        </section>
+-        <section className="card panel">
+-          <div className="panel-title">
+-            <h2>团队成员</h2>
+-            <button className="link" onClick={() => openDirectory()}>
+-              查看全部 <ArrowRight size={14} />
++          <footer>
++            {company !== "local" && (
++              <button onClick={() => switchSpace("local")}>关闭当前空间</button>
++            )}
++            <button onClick={() => go("spaces")}>
++              管理工作空间 <ArrowUpRight size={15} />
+             </button>
++          </footer>
++        </Dialog>
++      )}
++      {panel === "search" && (
++        <Dialog title="搜索工作空间" close={() => setPanel("")}>
++          <input
++            autoFocus
++            placeholder="查找员工、任务或页面"
++            value={search}
++            onChange={(e) => setSearch(e.target.value)}
++          />
++          <div className="choice-list">
++            {employees.rows
++              .filter((r) => r.name?.includes(search))
++              .map((r) => (
++                <button key={r.id} onClick={() => select(r.id)}>
++                  <Users size={15} />
++                  {r.name}
++                </button>
++              ))}
++            {search.trim() &&
++              searchRuns.rows.slice(0, 20).map((r) => (
++                <button key={r.id} onClick={() => go("tasks", r.id)}>
++                  <ListTodo size={15} />
++                  {r.title}
++                </button>
++              ))}
++            {[...work, ...settings]
++              .filter((p) => labels[p].includes(search))
++              .map((p) => (
++                <button key={p} onClick={() => go(p)}>
++                  {labels[p]}
++                </button>
++              ))}
+           </div>
+-          {teamPreview.map((a) => (
+-            <button
+-              className="item"
+-              key={a.id}
+-              onClick={() => go("employees", a.id)}
+-            >
+-              <span className="row-avatar">{a.role?.slice(0, 1) || "员"}</span>
+-              <div>
+-                <strong>{a.name}</strong>
+-                <small>{a.role}</small>
+-              </div>
+-              <small>
+-                {workingAgents.has(a.id)
+-                  ? "执行中"
+-                  : a.enabled === false
+-                    ? "已停用"
+-                    : "待命"}
+-              </small>
+-            </button>
+-          ))}
+-          {!agents.length && <Empty>当前范围还没有员工。<button className="link" onClick={()=>go("employees")}>打开员工目录</button></Empty>}
+-        </section>
+-        <section className="card panel">          <h2>近期交付</h2>{runs.filter(r=>r.status==="success").slice(0,3).map(r=><button className="item" key={r.id} onClick={()=>go("tasks",r.id)}><div>{r.title}</div><ArrowRight size={14}/></button>)}
+-          {!runs.some(r=>r.status==="success")&&<Empty>暂无交付</Empty>}</section>
+-        <section className="card panel"><div className="panel-title"><h2>工作空间活动</h2><button className="link" onClick={()=>go("health")}>系统状态</button></div>
+-          {logs.rows.map(e=><button className="item" key={e.id} onClick={()=>go("tasks",String(e.run_id))}><div><strong>{stageName[String(e.kind)]||statusText[String(e.kind)]||"运行更新"}</strong><small>{runs.find(r=>r.id===e.run_id)?.title||String(e.run_id).slice(0,8)}</small></div><small>{date(String(e.timestamp))}</small></button>)}
+-          {!logs.rows.length&&<Empty>{logs.error||"暂无活动"}</Empty>}</section>
+-        <section className="card panel"><div className="panel-title"><h2>工作空间进展</h2><button className="link" onClick={()=>go("projects")}>{projects.length} 个项目</button></div>
+-          <figure className="volume-chart"><figcaption>近 7 天新建任务</figcaption><div className="bar-chart">{days.map(d=><div key={d.label}><strong>{d.count}</strong><i style={{height:Math.max(2,50*d.count/maximum)}}/><small>{d.label}</small></div>)}</div></figure>
+-</section>
+-      </div>
+-      <details className="advanced"><summary>运行诊断</summary>      <div className="duty-line"><button onClick={()=>go("health")}><Activity size={15}/>Worker · {!ops?"…":ops.worker_recent?"在线":ops?.worker_seen?"心跳延迟":"尚无心跳"}</button>
+-        <button onClick={()=>go("tasks","failed")}>异常任务 {summary.data?states.failed||0:"…"}</button>
+-        <button onClick={()=>go("models")}>模型连接 {ops ? ops.connections.model||0 : "…"}</button>
+-        <button onClick={()=>go("tools")}>MCP 连接 {ops ? ops.connections.mcp||0 : "…"}</button></div>
+-</details>
+-    </>
++        </Dialog>
++      )}
++    </div>
+   );
+ }
++function sessionStorageSafe(key: string) {
++  return typeof window === "undefined" ? "" : sessionStorage.getItem(key);
++}
+diff --git a/web/app/professional.tsx b/web/app/professional.tsx
+new file mode 100644
+index 0000000..283fc9f
+--- /dev/null
++++ b/web/app/professional.tsx
+@@ -0,0 +1,56 @@
++"use client";
++import type { Go, PageName } from "./page-types";
++import { Projects } from "./projects";
++import { Tasks } from "./tasks";
++import { Workflows } from "./workflows";
++import { KnowledgeDesk, Monitor } from "./workspace-views";
++import { Audit } from "./employees";
++import { Overview } from "./overview";
++import { useRows } from "./client";
++export { SkillLibrary as SkillsArea } from "./agent-capabilities";
++function Dashboard({ go }: { go: Go }) {
++  const agents = useRows("/agents"),
++    projects = useRows("/projects"),
++    runs = useRows("/runs?all_projects=true", true, 4000);
++  return (
++    <Overview
++      go={go}
++      agents={agents.rows}
++      projects={projects.rows}
++      runs={runs.rows}
++      loading={runs.loading}
++      error={runs.error || agents.error || projects.error}
++    />
++  );
++}
++export function StageArea({
++  page,
++  initial,
++  go,
++}: {
++  page: PageName;
++  initial: string;
++  go: Go;
++}) {
++  switch (page) {
++    case "overview":
++      return <Dashboard go={go} />;
++    case "projects":
++      return <Projects initial={initial} />;
++    case "tasks":
++      return <Tasks initial={initial} />;
++    case "workflows":
++      return <Workflows onRun={(id) => go("tasks", id)} />;
++    case "knowledge":
++      return <KnowledgeDesk />;
++    case "health":
++      return (
++        <>
++          <Monitor />
++          <Audit />
++        </>
++      );
++    default:
++      return null;
++  }
++}
+diff --git a/web/app/spaces.tsx b/web/app/spaces.tsx
+new file mode 100644
+index 0000000..a715af1
+--- /dev/null
++++ b/web/app/spaces.tsx
+@@ -0,0 +1,227 @@
++"use client";
++import { useState } from "react";
++import { Archive, Folder, Plus } from "lucide-react";
++import { Field, Row, useCall, useResource, useRows } from "./client";
++import { Dialog } from "./desktop-dialog";
++
++export function Spaces({
++  company,
++  switchSpace,
++}: {
++  company: string;
++  switchSpace: (id: string) => void;
++}) {
++  const { rows, error } = useRows("/workspaces?include_archived=true");
++  const [id, select] = useState(company);
++  const [action, act] = useState("");
++  const [purge, setPurge] = useState(false);
++  const [path, setPath] = useState("");
++  const target = rows.find((r) => r.id === id);
++  const info = useResource<{
++    counts: Record<string, number>;
++    runs: number;
++    cache: number;
++    cache_path: string;
++    path: string;
++  }>("/workspaces/" + id + "/impact", false, !!target);
++  const { call, busy, report } = useCall();
++  const counts = info.data?.counts || {};
++  function choose(row: Row) {
++    select(row.id);
++    act("");
++    setPath("");
++    setPurge(false);
++  }
++  async function mutate(kind: string, name: string) {
++    const base = "/workspaces/" + id;
++    const result =
++      kind === "new"
++        ? await call("/workspaces", "POST", { name })
++        : kind === "clean"
++          ? await call(base + "/clean", "POST")
++          : kind === "delete"
++            ? await call(base, "DELETE", {
++                name,
++                files_path: purge ? path : "",
++              })
++            : await call(
++                base,
++                "PATCH",
++                kind === "rename" ? { name } : { archived: kind === "archive" },
++              );
++    if (!result) return;
++    act("");
++    setPurge(false);
++    setPath("");
++    if (kind === "new") switchSpace(result.id);
++    else if (kind === "delete" || kind === "archive") {
++      if (id === company) switchSpace("local");
++      else select("local");
++    } else if (kind === "clean")
++      report("已清理 " + result.removed + " 个可重建索引标记");
++  }
++  return (
++    <section className="space-management">
++      <div className="panel-title">
++        <h2>工作空间</h2>
++        <button onClick={() => act("new")}>
++          <Plus size={15} />
++          新建空间
++        </button>
++      </div>
++      {error && <p role="alert">{error}</p>}
++      <div className="settings-split">
++        <div className="choice-list">
++          {rows.map((r) => (
++            <button
++              key={r.id}
++              aria-pressed={id === r.id}
++              onClick={() => choose(r)}
++            >
++              {r.archived ? <Archive size={16} /> : <Folder size={16} />}{" "}
++              {r.name}
++              {r.id === company && <small>当前</small>}
++            </button>
++          ))}
++        </div>
++        {target && (
++          <div className="stack">
++            <h3>{target.name}</h3>
++            {info.error && <p role="alert">{info.error.message}</p>}
++            {info.data && (
++              <>
++                <p>
++                  员工 {counts.agent || 0} · 任务 {info.data.runs} · 会话{" "}
++                  {counts.conversation || 0} · 知识{" "}
++                  {(counts.knowledge || 0) + (counts.memory || 0)} · 文件{" "}
++                  {counts.artifact || 0}
++                </p>
++                <small>成果存储目录</small>
++                <code>{info.data.path}</code>
++              </>
++            )}
++            <div className="toolbar">
++              {!target.archived && target.id !== company && (
++                <button onClick={() => switchSpace(id)}>切换至此空间</button>
++              )}
++              {target.id === company && id !== "local" && (
++                <button onClick={() => switchSpace("local")}>
++                  关闭当前空间
++                </button>
++              )}
++              {id !== "local" && (
++                <>
++                  <button onClick={() => act("rename")}>重命名</button>
++                  <button
++                    onClick={() => act(target.archived ? "restore" : "archive")}
++                  >
++                    {target.archived ? "恢复" : "归档"}
++                  </button>
++                  <button className="danger" onClick={() => act("delete")}>
++                    删除空间
++                  </button>
++                </>
++              )}
++              <button disabled={!info.data} onClick={() => act("clean")}>
++                清理缓存
++              </button>
++            </div>
++          </div>
++        )}
++      </div>
++      {action && (
++        <Dialog
++          title={
++            {
++              new: "新建空间",
++              clean: "预览缓存清理",
++              rename: "重命名空间",
++              delete: "删除空间",
++              archive: "归档空间",
++              restore: "恢复空间",
++            }[action] || "工作空间"
++          }
++          close={() => act("")}
++        >
++          <form
++            className="stack"
++            onSubmit={(e) => {
++              e.preventDefault();
++              void mutate(
++                action,
++                String(new FormData(e.currentTarget).get("name") || "").trim(),
++              );
++            }}
++          >
++            {["new", "rename", "delete"].includes(action) && (
++              <Field
++                label={
++                  action === "delete" ? "输入完整空间名称以确认" : "空间名称"
++                }
++              >
++                <input
++                  name="name"
++                  required
++                  maxLength={120}
++                  defaultValue={action === "rename" ? target?.name : ""}
++                />
++              </Field>
++            )}
++            {action === "clean" && (
++              <p>
++                将移除 {info.data?.cache ?? 0}{" "}
++                个检索索引标记，下次使用时重建。已上传的文件会保留。
++                <br />
++                <code>{info.data?.cache_path}</code>
++              </p>
++            )}
++            {action === "archive" && (
++              <p>从切换列表隐藏此空间，可在此处恢复。</p>
++            )}
++            {action === "restore" && <p>此空间将重新出现在切换列表中。</p>}
++            {action === "delete" && (
++              <>
++                <p>
++                  将移除 {counts.agent || 0} 位员工、{info.data?.runs || 0}{" "}
++                  个任务、{counts.conversation || 0}{" "}
++                  个会话及此空间的知识和文件记录。
++                </p>
++                <label>
++                  <input
++                    type="checkbox"
++                    checked={purge}
++                    onChange={(e) => setPurge(e.target.checked)}
++                  />{" "}
++                  同时永久删除已登记的成果文件
++                </label>
++                {purge && (
++                  <>
++                    <code>{info.data?.path}</code>
++                    <Field label="再次输入上方完整目录">
++                      <input
++                        required
++                        value={path}
++                        onChange={(e) => setPath(e.target.value)}
++                      />
++                    </Field>
++                  </>
++                )}
++              </>
++            )}
++            <footer>
++              <button type="button" onClick={() => act("")}>
++                取消
++              </button>
++              <button
++                className={action === "delete" ? "danger" : "primary"}
++                disabled={busy || (purge && path !== info.data?.path)}
++              >
++                确认
++              </button>
++            </footer>
++          </form>
++        </Dialog>
++      )}
++    </section>
++  );
++}
+diff --git a/web/app/tasks.tsx b/web/app/tasks.tsx
+index 788b808..4ce69cd 100644
+--- a/web/app/tasks.tsx
++++ b/web/app/tasks.tsx
+@@ -333,7 +333,7 @@ function RunDetail({ run, rows }: { run: Row; rows: Row[] }) {
+     {!!messages.length && <section><h2>任务通讯</h2>{messages.map(row => <article className="record" key={row.id}>
+       <strong>{String(row.mode)} · {String(row.channel)}</strong><p>{row.text}</p><small>{date(row.created)} · 追踪 {String(row.trace_id)}</small>
+     </article>)}</section>}
+-    <section className="task-history"><h2>执行时间线</h2><EventList rows={events}/></section>
++    <details className="task-history"><summary>执行时间线 · {events.length} 个事件</summary><EventList rows={events}/></details>
+     {!!run.result && <article className="record"><strong>交付结果</strong><p>{String(run.result)}</p></article>}
+     </div><section className="inspector"><div className="panel-title"><h2>任务检查器</h2><small>{events.length} 个事件</small><button aria-expanded={inspecting} onClick={()=>setInspecting(!inspecting)}>{inspecting?"收起":"展开检查器"}</button></div>{inspecting&&<><div className="segmented">{["概览","审批","工具","用量","上下文","历史","产物"].map(t=><button key={t} aria-pressed={pane===t} onClick={()=>setPane(t)}>{t}</button>)}</div>
+     {pane==="用量"?<UsageDetail run={run} events={events}/>:pane==="概览"?<div className="stack">{graph?.nodes?.length?graph.nodes.map(n=><div className="item" key={n.id}><div>{n.label}</div><Status status={nodes[n.id]?.status||"queued"}/></div>):<><p>{String(run.instruction||run.title)}</p>{(run.depends as string[]||[]).map(id=><a key={id} href={"#tasks/"+id}>依赖任务 {id.slice(0,8)}</a>)}{rows.filter(r=>r.parent===run.id).map(r=><a key={r.id} href={"#tasks/"+r.id}>{r.title}</a>)}</>}</div>:pane==="产物"?<Artifacts project={run.project || ""} run={run.id} allowUpload={false}/>:<EventList rows={events.filter(e=>pane==="历史"||(pane==="审批"?(e.kind==="approval"||e.action==="approve"||e.action==="reject"):pane==="工具"?(!!e.tool||!!e.operation||e.kind==="approval"):["context_window","capability_selection"].includes(String(e.kind))))}/>}</>}</section>
+diff --git a/web/app/workflows.tsx b/web/app/workflows.tsx
+index b802961..6ad75e8 100644
+--- a/web/app/workflows.tsx
++++ b/web/app/workflows.tsx
+@@ -143,7 +143,7 @@ function Editor({ row, onSaved, onRun }: { row?: Row; onSaved: (id: string) => v
+         </ReactFlow>
+         {!nodes.length && <div className="canvas-empty"><GitBranch size={27}/><p>添加节点开始编辑流程</p></div>}
+       </div>
+-      <aside className="flow-side">
++      <aside className="flow-side" hidden={!selectedNode}><div className="panel-title"><small>节点配置</small><button type="button" onClick={()=>setChosen("")}>收起</button></div>
+         <h2>节点设置</h2>{nodes.length>0&&<Field label="选择节点"><select value={chosen} onChange={e=>setChosen(e.target.value)}><option value="">选择要配置的节点</option>{nodes.map(n=><option key={n.id} value={n.id}>{n.data.spec.label}</option>)}</select></Field>}
+         {selectedNode && nodes.length>1 && <details key={selectedNode.id}><summary>管理节点连线</summary>
+           <Field label="连接到节点"><select value={edgeTarget} onChange={e=>setEdgeTarget(e.target.value)}>
+@@ -200,5 +200,6 @@ function Editor({ row, onSaved, onRun }: { row?: Row; onSaved: (id: string) => v
+         </form> : <Empty>在画布上选择节点。</Empty>}
+       </aside>
+     </div>
++    {row&&<details className="record"><summary>运行历史 · {matching.length}</summary>{matching.map(r=><button key={r.id} className="item" onClick={()=>onRun(r.id)}>{r.title} <Status status={r.status}/></button>)}</details>}
+   </div>;
+ }
+diff --git a/web/e2e/capabilities.spec.ts b/web/e2e/capabilities.spec.ts
+index 0d847ad..b5e714b 100644
+--- a/web/e2e/capabilities.spec.ts
++++ b/web/e2e/capabilities.spec.ts
+@@ -16,8 +16,8 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
+     id,
+   );
+   await page.goto("/#employees/" + agent.id);
+-  await page.getByRole("button",{name:"管理能力"}).click();
+-  await page.getByRole("button", { name: "Skills", exact: true }).click();
++  await page.getByRole("button",{name:"员工设置"}).click();
++  await page.getByRole("button", { name: "能力", exact: true }).click();
+   await page.getByRole("button", { name: "新建 Skill" }).click();
+   const name = "交付核验-" + Date.now();
+   await page.getByLabel("Skill 名称").fill(name);
+@@ -37,8 +37,13 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
+     await page.screenshot({
+       path: process.env.TEST_EVIDENCE_DIR + "/Skills.png",
+     });
+-  await page.getByRole("button", { name: "工具与 MCP", exact: true }).click();
+-  await page.getByRole("button", { name: "连接只读示例" }).click();
++  await page.keyboard.press("Escape");
++  await page.goto("/#tools");
++  await page.getByRole("button",{name:"连接只读示例"}).click();
++  await expect(page.getByText("声明只读",{exact:true})).toBeVisible();
++  await page.goto("/#chat/"+agent.id);
++  await page.getByRole("button",{name:"员工设置"}).click();
++  await page.getByRole("button",{name:"能力",exact:true}).click();
+   await expect(page.getByText("声明只读",{exact:true})).toBeVisible();
+   await page.getByRole("button",{name:"授权此工具"}).click();
+   await page.getByText("高级能力 · 回执与安全重放",{exact:true}).click();
+@@ -51,7 +56,7 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
+   ).toBeVisible();
+   if (process.env.TEST_EVIDENCE_DIR)
+     await page.locator("section.cap-section").filter({has:page.getByRole("heading",{name:"MCP 连接器"})}).screenshot({ path: process.env.TEST_EVIDENCE_DIR + "/MCP.png" });
+-  await page.setViewportSize({ width: 390, height: 844 });
++  await page.setViewportSize({ width: 1280, height: 800 });
+   await page.getByRole("status").filter({hasText:"字符数 3"}).scrollIntoViewIfNeeded();
+   expect(
+     await page.evaluate(
+@@ -60,7 +65,7 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
+   ).toBe(true);
+   if (process.env.TEST_EVIDENCE_DIR)
+     await page.screenshot({
+-      path: process.env.TEST_EVIDENCE_DIR + "/手机.png",
++      path: process.env.TEST_EVIDENCE_DIR + "/桌面工具授权.png",
+     });
+   await page.getByRole("button", { name: "撤销授权" }).click();
+   await expect(page.getByRole("button", { name: "测试调用" })).toHaveCount(0);
+@@ -88,9 +93,7 @@ test("远程 HTTP 登记策略与同范围授权",async({page,request})=>{
+     await page.addInitScript(id=>sessionStorage.setItem("desk.company",id),workspace);
+     const headers={"X-Workspace":workspace};
+     const agent=await (await request.post("/api/agents",{headers,data:{name:"授权范围回归",role:"核对员"}})).json();
+-    await page.goto("/#employees/"+agent.id);
+-    await page.getByRole("button",{name:"管理能力"}).click();
+-    await page.getByRole("button",{name:"工具与 MCP",exact:true}).click();
++    await page.goto("/#tools");
+     await page.getByText("添加远程 HTTP 连接",{exact:true}).click();
+     const name="HTTP 连接 "+Date.now();
+     await page.getByLabel("服务名称").fill(name);
+@@ -105,6 +108,7 @@ test("远程 HTTP 登记策略与同范围授权",async({page,request})=>{
+     expect(methods).toEqual(expect.arrayContaining(["initialize","tools/list"]));
+     await expect(page.getByText("条目号 · 示例", {exact:false})).toBeVisible();
+     await page.getByRole("button",{name:"授权此工具"}).click();
++    await page.getByLabel("授权员工",{exact:true}).selectOption(agent.id);
+     await page.getByLabel("调用额度").fill("3");
+     await page.getByRole("button",{name:"保存授权"}).click();
+     await page.getByRole("button",{name:"修改授权"}).click();
+diff --git a/web/e2e/desktop-conversations.spec.ts b/web/e2e/desktop-conversations.spec.ts
+new file mode 100644
+index 0000000..ca1a6c9
+--- /dev/null
++++ b/web/e2e/desktop-conversations.spec.ts
+@@ -0,0 +1,174 @@
++import { expect, test } from "@playwright/test";
++
++test("从桌面对话创建员工、切换草稿并管理真实会话", async ({
++  page,
++  request,
++}) => {
++  const create = async (path: string, data: object, space = "local") => {
++    const response = await request.post("/api" + path, {
++      data,
++      headers: { "X-Workspace": space },
++    });
++    expect(response.ok()).toBeTruthy();
++    return response.json();
++  };
++  const space = await create("/workspaces", { name: "桌面对话验收" });
++  const model = await create(
++    "/models",
++    {
++      name: "本机模型",
++      model: "Qwen2.5-0.5B-Instruct",
++      base_url: "http://127.0.0.1:8088/v1",
++    },
++    space.id,
++  );
++  const employee = await create(
++    "/agents",
++    { name: "记录员", connection: model.id },
++    space.id,
++  );
++  await page.addInitScript(
++    (id) => sessionStorage.setItem("desk.company", id),
++    space.id,
++  );
++  await page.goto("/");
++  await expect(
++    page.getByRole("heading", { name: "记录员", exact: true }),
++  ).toBeVisible();
++  await page
++    .getByRole("textbox", { name: "消息", exact: true })
++    .fill("只属于记录员的草稿");
++  await page.getByRole("button", { name: "新建员工", exact: true }).click();
++  const dialog = page.getByRole("dialog");
++  await expect(dialog.locator("input, textarea, select")).toHaveCount(2);
++  await dialog.getByLabel("名称").fill("编辑");
++  await dialog.getByRole("button", { name: "创建", exact: true }).click();
++  await expect(
++    page.getByRole("heading", { name: "编辑", exact: true }),
++  ).toBeVisible();
++  const input = page.getByRole("textbox", { name: "消息", exact: true });
++  await expect(input).toHaveValue("");
++  await input.fill("把读书会时间写成一句话：周六下午两点。");
++  const posted = page.waitForResponse(
++    (r) =>
++      r.request().method() === "POST" &&
++      new URL(r.url()).pathname === "/api/runs",
++  );
++  await page.getByRole("button", { name: "发送", exact: true }).click();
++  const run = await (await posted).json();
++  expect(run.id).toBeTruthy();
++  await page
++    .locator(".rail-agents button")
++    .filter({ hasText: "记录员" })
++    .click();
++  await expect(input).toHaveValue("只属于记录员的草稿");
++  await expect.poll(async () => {
++    const response = await request.get("/api/runs/" + run.id, {
++      headers: { "X-Workspace": space.id },
++    });
++    return (await response.json()).status;
++  }, { timeout: 45_000 }).toBe("success");
++  await page.getByRole("button", { name: "会话历史" }).click();
++  await dialog.getByRole("button", { name: "新会话" }).click();
++  await page.getByRole("button", { name: "会话历史" }).click();
++  page.once("dialog", (d) => d.accept("会议记录"));
++  await dialog.getByRole("button", { name: "重命名" }).click();
++  await expect(dialog.getByRole("button", { name: "会议记录" })).toBeVisible();
++  page.once("dialog", (d) => d.dismiss());
++  await dialog.getByRole("button", { name: "删除", exact: true }).click();
++  await expect(dialog.getByRole("button", { name: "会议记录" })).toBeVisible();
++  page.once("dialog", (d) => d.accept());
++  await dialog.getByRole("button", { name: "删除", exact: true }).click();
++  await expect(dialog.getByRole("button", { name: "会议记录" })).toHaveCount(0);
++  await page.keyboard.press("Escape");
++  await expect(dialog).toHaveCount(0);
++  await page.goto("/#employees/" + employee.id);
++  await expect(
++    page.getByRole("heading", { name: "记录员", exact: true }),
++  ).toBeVisible();
++});
++
++test("工作空间删除预览与键盘取消", async ({ page, request }) => {
++  const res = await request.post("/api/workspaces", {
++    data: { name: "待复查空间" },
++  });
++  const space = await res.json();
++  await page.goto("/#spaces");
++  const panel = page.locator(".space-management");
++  await panel.getByRole("button", { name: "待复查空间" }).last().click();
++  await expect(panel.getByText("成果存储目录")).toBeVisible();
++  await panel.getByRole("button", { name: "删除空间" }).click();
++  const dialog = page.getByRole("dialog");
++  await expect(dialog).toContainText("将移除");
++  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
++  await dialog.getByRole("checkbox").check();
++  await expect(dialog.getByRole("button", { name: "确认" })).toBeDisabled();
++  await page.keyboard.press("Escape");
++  await expect(dialog).toHaveCount(0);
++  expect(
++    (await request.get("/api/workspaces/" + space.id + "/impact")).ok(),
++  ).toBeTruthy();
++});
++
++test("实际切换、关闭、归档及恢复空间，设置模型与外观", async ({
++  page,
++  request,
++}) => {
++  const name = "生命周期-" + Date.now();
++  const space = await (
++    await request.post("/api/workspaces", { data: { name } })
++  ).json();
++  await page.goto("/#spaces");
++  await page.getByRole("button", { name, exact: true }).click();
++  await page.getByRole("button", { name: "切换至此空间" }).click();
++  await expect(page.locator(".rail-space")).toContainText(name);
++  await page.locator(".rail-space").click();
++  await page.getByRole("button", { name: "关闭当前空间" }).click();
++  await expect(page.locator(".rail-space")).toContainText("本地工作空间");
++  await page.goto("/#spaces");
++  await page.getByRole("button", { name, exact: true }).click();
++  await page.getByRole("button", { name: "归档", exact: true }).click();
++  await page
++    .getByRole("dialog")
++    .getByRole("button", { name: "确认", exact: true })
++    .click();
++  await page.getByRole("button", { name, exact: true }).click();
++  await page.getByRole("button", { name: "恢复", exact: true }).click();
++  await page
++    .getByRole("dialog")
++    .getByRole("button", { name: "确认", exact: true })
++    .click();
++  await expect
++    .poll(async () =>
++      (await (await request.get("/api/workspaces")).json()).some(
++        (r: { id: string }) => r.id === space.id,
++      ),
++    )
++    .toBe(true);
++  await page.goto("/#appearance");
++  await page.getByLabel("主题").selectOption("dark");
++  await page.reload();
++  await expect(page.locator(".desktop-shell")).toHaveAttribute(
++    "data-theme",
++    "dark",
++  );
++  const rail = page.getByRole("separator", { name: "调整员工栏宽度" });
++  const previous = Number(await rail.getAttribute("aria-valuenow"));
++  await rail.press("ArrowRight");
++  await expect(rail).toHaveAttribute("aria-valuenow", String(previous + 8));
++  const modelName = "发现模型验收-" + Date.now();
++  const configured = await request.post("/api/models", {
++    data: {
++      name: modelName,
++      model: "discovery-test-placeholder",
++      base_url: "http://127.0.0.1:8088/v1",
++    },
++  });
++  expect(configured.ok()).toBeTruthy();
++  await page.goto("/#models");
++  await page.getByRole("button", { name: new RegExp(modelName) }).click();
++  await page.getByRole("button", { name: "发现模型", exact: true }).click();
++  await expect(
++    page.getByRole("combobox", { name: "模型名称" }).locator('option[value="id:Qwen2.5-0.5B-Instruct"]'),
++  ).toHaveCount(1);
++});
+diff --git a/web/e2e/desktop-summary.spec.ts b/web/e2e/desktop-summary.spec.ts
+index e8ef9ca..0795cd9 100644
+--- a/web/e2e/desktop-summary.spec.ts
++++ b/web/e2e/desktop-summary.spec.ts
+@@ -16,14 +16,14 @@ test("首页摘要沿用实际指标，键盘打开对应目录、执行列表
+   await expect(summary.getByRole("button", {name:/^团队员工/})).toContainText(String(agents.length));
+   await summary.getByRole("button", {name:/^团队员工/}).press("Enter");
+   await expect(page.getByLabel("状态过滤")).toHaveValue("");
+-  await expect(page.locator(".min-panel .panel-title")).toContainText(agents.length + " 位员工");
++  await expect(page.locator(".directory>small")).toContainText(agents.length + " 位员工");
+   await page.goto("/#overview");
+   await summary.getByRole("button", {name:/^工作中员工/}).press("Space");
+   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
+   await page.reload();
+   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
+ 
+-  for (const [label, state, tab] of [["执行任务", "running", "任务列表"], ["待审批", "approval", "审批"]]) {
++  for (const [label, state] of [["执行任务", "running", "任务列表"], ["待审批", "approval", "审批"]]) {
+     await page.goto("/#overview");
+     const response = page.waitForResponse(r => {
+       const url = new URL(r.url());
+@@ -32,7 +32,7 @@ test("首页摘要沿用实际指标，键盘打开对应目录、执行列表
+     await summary.getByRole("button", {name:new RegExp("^" + label)}).press("Enter");
+     expect((await response).ok()).toBeTruthy();
+     await expect(page.getByLabel("任务状态")).toHaveValue(state);
+-    await expect(page.getByRole("navigation",{name:"任务与工作流子导航"}).getByRole("button",{name:tab,exact:true})).toHaveAttribute("aria-current","page");
++    await expect(page.getByRole("navigation",{name:"页面导航"}).getByRole("button",{name:"任务列表",exact:true})).toHaveAttribute("aria-current","page");
+   }
+ });
+ 
+@@ -64,11 +64,11 @@ test("项目摘要区分当前项目与其他项目的执行员工，零审批
+   const feed = page.locator("section").filter({has:page.getByRole("heading",{name:"任务动态",exact:true})});
+   await expect(feed.locator(".item strong")).toHaveText([verification.title,active.title,failed.title,done.title]);
+   await summary.getByRole("button",{name:/^团队员工/}).click();
+-  await expect(page.locator(".min-panel .panel-title")).toContainText(members.length + " 位员工");
++  await expect(page.locator(".directory>small")).toContainText(members.length + " 位员工");
+   await selectProject();
+   await summary.getByRole("button",{name:/^工作中员工/}).press("Enter");
+   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
+-  await expect(page.locator(".roster .person strong")).toHaveText([worker.name]);
++  await expect(page.locator(".directory .item a")).toHaveText([worker.name]);
+   await selectProject();
+   await summary.getByRole("button",{name:/^执行任务/}).click();
+   await expect(page.getByLabel("项目过滤")).toHaveValue(project.id);
+diff --git a/web/e2e/information-architecture.spec.ts b/web/e2e/information-architecture.spec.ts
+index a171e38..39656f7 100644
+--- a/web/e2e/information-architecture.spec.ts
++++ b/web/e2e/information-architecture.spec.ts
+@@ -49,7 +49,7 @@ test("高级任务保留折叠字段并经正式入口提交",async({page,reques
+   await expect(page.getByRole("status").filter({hasText:"已进入执行队列"})).toBeVisible();
+ });
+ 
+-for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
++for(const [width,height] of [[1440,900],[1280,800],[1920,1080]]){
+   for(const theme of ["light","dark"]){
+     test(`主要页面视觉与溢出 ${width} ${theme}`,async({page,request},info)=>{
+       const agents=await (await request.get("/api/agents",{headers})).json();
+@@ -61,16 +61,16 @@ for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
+       await page.addInitScript(value=>localStorage.setItem("desk.theme",value),theme);
+       const folder=process.env.UI_VISUAL_DIR||info.outputPath("screenshots");
+       await mkdir(folder,{recursive:true});
+-      for(const [name,hash] of Object.entries({工作台:"overview",员工列表:"employees",员工详情:"employees/"+agents[0].id,项目团队:"projects/"+projects[0].id,任务工作台:"tasks/"+runs[0].id,创建任务:"tasks/new",知识:"knowledge",MCP:"tools",Skills:"skills",工作流:"workflows",系统设置:"models",运行状态:"health"})){
++      for(const [name,hash] of Object.entries({工作台:"overview",员工列表:"employees/?",员工详情:"employees/"+agents[0].id,项目团队:"projects/"+projects[0].id,任务工作台:"tasks/"+runs[0].id,创建任务:"tasks/new",知识:"knowledge",MCP:"tools",Skills:"skills",工作流:"workflows",系统设置:"models",运行状态:"health"})){
+         await page.goto("/#"+hash);
+         await expect(page.locator(".shell")).toHaveAttribute("data-theme",theme);
+-        const titles:Record<string,string>={工作台:"工作台",员工列表:"AI 员工",员工详情:"AI 员工",项目团队:"项目与团队",任务工作台:"任务工作台",创建任务:"任务工作台",知识:"记忆与知识",MCP:"工具中心",Skills:"Skills 库",工作流:"工作流",系统设置:"设置与模型",运行状态:"系统状态"};
+-        await expect(page.locator("main h1")).toHaveText(titles[name]);
++        const titles:Record<string,string>={工作台:"工作台",员工列表:"员工目录",员工详情:agents[0].name,项目团队:"项目与团队",任务工作台:"任务工作台",创建任务:"任务工作台",知识:"记忆与知识",MCP:"工具中心",Skills:"Skills 库",工作流:"工作流",系统设置:"设置与模型",运行状态:"系统状态"};
++        await expect(page.getByRole("main").getByRole("heading",{name:titles[name],exact:true}).first()).toBeVisible();
+         if(name==="工作台"){
+           await expect(page.locator(".metrics-strip strong").first()).toHaveText(/^\d+$/);
+           await expect(page.locator(".overview-grid .item").first()).toBeVisible();
+         }
+-        if(name==="员工列表")await expect(page.locator(".roster .person").first()).toBeVisible();
++        if(name==="员工列表")await expect(page.locator(".directory .item a").first()).toBeVisible();
+         if(name==="MCP")await expect(page.locator(".tool-card").first()).toBeVisible();
+         if(name==="Skills")await expect(page.locator("article.cap-item").first()).toBeVisible();
+         if(name==="知识")await expect(page.getByLabel("知识所属项目").locator("option").nth(1)).toBeAttached();
+@@ -79,7 +79,11 @@ for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
+         if(name==="员工详情")await expect(page.getByRole("heading",{name:agents[0].name,exact:true})).toBeVisible();
+         if(name==="项目团队")await expect(page.getByRole("heading",{name:"团队负责人"})).toBeVisible();
+         if(name==="任务工作台")await expect(page.getByRole("heading",{name:"任务检查器"})).toBeVisible();
+-        if(name==="运行状态")await expect(page.getByText("三个服务版本一致",{exact:true})).toBeVisible();
++        if(name==="运行状态"){
++          const health = await (await request.get("/api/health")).json();
++          await expect(page.getByText("API 构建", {exact:true}).locator("..").locator("dd")).toHaveText(health.api_build);
++          await expect(page.getByText("Worker 构建", {exact:true}).locator("..").locator("dd")).toHaveText(health.worker_build);
++        }
+         if(name==="工作流")await page.getByRole("button",{name:/双员工交接验收/}).first().click();
+         await page.evaluate(()=>document.fonts.ready);
+         await expect(page.locator("main")).not.toContainText(/\bNaN\b|\bundefined\b|Invalid Date/);
+@@ -180,7 +184,7 @@ for(const composite of [false,true]){
+     const flow=await (await saved).json();
+     await page.reload();
+     await page.getByRole("button",{name:new RegExp(name)}).click();
+-    await page.getByLabel("选择节点").selectOption({label:"检查结果"});
++    await page.locator(".react-flow__node").filter({hasText:"检查结果"}).click();
+     await expect(page.getByLabel("比较方式").first()).toHaveValue(composite?"and":"eq");
+     const submitted=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().includes("/workflows/"+flow.id+"/run"));
+     await page.getByRole("button",{name:"运行已保存版本"}).click();
+diff --git a/web/e2e/planning.spec.ts b/web/e2e/planning.spec.ts
+index b5ec504..0a965ea 100644
+--- a/web/e2e/planning.spec.ts
++++ b/web/e2e/planning.spec.ts
+@@ -37,11 +37,11 @@ test("创建统一引擎任务，在刷新后核对步骤和模型用量", async
+   const summary = page.getByLabel("分阶段用量");
+   await expect(summary).toContainText("已知实际用量");
+   await expect(summary).toContainText("汇总");
+-  for(const theme of ["light","dark"]){
++  for(const theme of ["light","dark"] as const){
+     await page.setViewportSize({width:1440,height:900});
+-    if(theme==="dark") await page.getByRole("button",{name:"切换深浅主题"}).click();
+-    for(const width of [1440,390]){
+-      await page.setViewportSize({width,height:width===390?844:900});
++    await page.emulateMedia({colorScheme:theme});
++    for(const width of [1280,1440,1920]){
++      await page.setViewportSize({width,height:width===1280?800:width===1920?1080:900});
+       await expect(page.locator(".shell")).toHaveAttribute("data-theme", theme);
+       await summary.scrollIntoViewIfNeeded();
+       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBeTruthy();
+diff --git a/web/e2e/v2.spec.ts b/web/e2e/v2.spec.ts
+index 99b22b0..162175b 100644
+--- a/web/e2e/v2.spec.ts
++++ b/web/e2e/v2.spec.ts
+@@ -5,13 +5,14 @@ test.beforeEach(async ({ page }) => {
+ });
+ 
+ test("驾驶舱指标跳转到对应筛选，员工名册可切换视图和筛选", async ({ page }) => {
+-  await page.goto("/");
++  await page.goto("/#overview");
+   await page.getByText("运行诊断",{exact:true}).click();
+   await page.getByRole("button", {name: /^异常任务/}).press("Enter");
+   await expect(page.getByLabel("任务状态")).toHaveValue("failed");
+   await page.getByLabel("搜索任务").fill("未匹配-" + Date.now());
+   await expect(page.getByText("没有任务记录。")).toBeVisible();
+-  await page.getByRole("button", { name:"AI 团队", exact:true }).first().press("Enter");
++  await page.goto("/#overview");
++  await page.getByRole("button", {name:/团队员工/}).first().press("Enter");
+   await page.getByRole("button", {name:"列表", exact:true}).click();
+   await expect(page.locator(".roster")).toHaveClass(/roster-list/);
+   await page.getByLabel("状态过滤").selectOption("待命");
+diff --git a/web/e2e/workspace.spec.ts b/web/e2e/workspace.spec.ts
+index d52e390..57aefaa 100644
+--- a/web/e2e/workspace.spec.ts
++++ b/web/e2e/workspace.spec.ts
+@@ -9,24 +9,18 @@ test("管理员从网页创建员工，发送真实模型消息并在刷新后
+   const errors: string[] = [];
+   page.on("pageerror", e => errors.push(e.message));
+   await page.goto("/");
+-  await expect(page.getByRole("heading", { name: "工作台", exact: true })).toBeVisible();
+-  await page.getByRole("button", { name: "AI 团队", exact: true }).first().press("Enter");
+-  await page.getByRole("button", { name: "新建员工" }).press("Enter");
+-  await page.getByText("姓名", { exact: true }).locator("..").locator("input").fill(name);
+-  await page.getByText("职业角色", { exact: true }).locator("..").locator("input").fill("联调助理");
+-  await page.getByRole("button",{name:"下一步"}).click();
+-  await page.getByText("模型连接", { exact: true }).locator("..").locator("select").selectOption({ label: "本地 Qwen 2.5" });
+-  for(let i=0;i<3;i++) await page.getByRole("button",{name:"下一步"}).click();
+-  await page.getByRole("button", { name: "保存员工" }).press("Enter");
+-  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+-  await page.getByRole("button",{name:"会话",exact:true}).click();
+-  await page.getByRole("textbox", { name: "会话名称" }).fill("网页真实会话");
+-  await page.getByRole("button", { name: "创建会话" }).press("Enter");
++  await page.getByRole("button",{name:"新建员工",exact:true}).first().click();
++  const dialog=page.getByRole("dialog");
++  await dialog.getByLabel("名称").fill(name);
++  await dialog.getByRole("combobox",{name:"模型",exact:true}).selectOption({label:"本地 Qwen 2.5"});
++  await dialog.getByRole("button",{name:"创建",exact:true}).click();
++  await expect(page.getByRole("heading",{name,exact:true})).toBeVisible();
+   await page.getByRole("textbox", { name: "消息", exact: true }).fill("请回答 3 加 4 等于几，只写数字。");
+   await page.getByRole("button", { name: "发送", exact: true }).press("Enter");
+   await expect(page.getByText("已完成", { exact: true })).toBeVisible({ timeout: 30_000 });
+   await expect(page.locator(".bubble.assistant")).toContainText("7");
+   const humanMessage = page.locator(".bubble.human");
++  await humanMessage.getByText("消息操作",{exact:true}).click();
+   await humanMessage.getByRole("button", { name: "置顶到上下文" }).press("Enter");
+   await expect(humanMessage.getByRole("button", { name: "取消置顶" })).toHaveAttribute("aria-pressed", "true");
+   await page.locator(".bubble.human").getByRole("button", { name: "分享摘录" }).press("Enter");
+@@ -36,11 +30,9 @@ test("管理员从网页创建员工，发送真实模型消息并在刷新后
+   await page.getByRole("button", { name: "授权发送" }).press("Enter");
+   await expect(page.getByLabel("摘录原文")).toHaveCount(0);
+   await page.reload();
+-  await page.getByRole("button", { name: "AI 团队", exact: true }).first().press("Enter");
+-  await page.getByRole("textbox", { name: "搜索员工" }).fill(name);
+-  await page.getByRole("button", { name: new RegExp(name) }).press("Enter");
+-  await page.getByRole("button",{name:"会话",exact:true}).click();
+-  await page.getByRole("button", { name: "网页真实会话", exact: true }).press("Enter");
++  await page.getByRole("button",{name:"会话历史"}).click();
++  await page.getByRole("dialog").getByRole("button",{name:/请回答 3 加 4/}).click();
++  await humanMessage.getByText("消息操作",{exact:true}).click();
+   await expect(page.locator(".bubble.assistant")).toContainText("7");
+   await humanMessage.getByRole("button", { name: "取消置顶" }).press("Enter");
+   await expect(humanMessage.getByRole("button", { name: "置顶到上下文" })).toHaveAttribute("aria-pressed", "false");
+diff --git a/web/next.config.ts b/web/next.config.ts
+index d329d6a..f5b3d04 100644
+--- a/web/next.config.ts
++++ b/web/next.config.ts
+@@ -9,6 +9,7 @@ const build = existsSync(path.join(root,"backend/platform_app/release.py"))
+   : process.env.PLATFORM_BUILD_ID || "unidentified";
+ 
+ const config: NextConfig = {
++  devIndicators: false,
+   env: {NEXT_PUBLIC_PLATFORM_BUILD: build},
+   generateBuildId: async () => build,
+   output: "standalone",

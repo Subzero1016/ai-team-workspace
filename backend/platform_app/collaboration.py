@@ -114,8 +114,8 @@ def create_run(db, org, value: RunInput, *, internal=False, extra=None):
             previous_turn = active.id
         elif active:
             raise HTTPException(409, "当前会话还有未结束的运行")
+    agent = get(db, org, "agent", value.agent, lock=True)
     member(db, org, value.project, value.agent)
-    agent = get(db, org, "agent", value.agent)
     project_connection = (
         get(db, org, "project", value.project).data.get("connection") if value.project else ""
     )

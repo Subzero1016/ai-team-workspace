@@ -3,6 +3,7 @@ import "@xyflow/react/dist/style.css";
 import "./design-tokens.css";
 import "./style.css";
 import "./workspace.css";
+import "./desktop.css";
 
 export const metadata: Metadata = {
   title: "协作台 · AI 团队工作空间",

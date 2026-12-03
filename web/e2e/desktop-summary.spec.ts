@@ -16,14 +16,14 @@ test("首页摘要沿用实际指标，键盘打开对应目录、执行列表�
   await expect(summary.getByRole("button", {name:/^团队员工/})).toContainText(String(agents.length));
   await summary.getByRole("button", {name:/^团队员工/}).press("Enter");
   await expect(page.getByLabel("状态过滤")).toHaveValue("");
-  await expect(page.locator(".min-panel .panel-title")).toContainText(agents.length + " 位员工");
+  await expect(page.locator(".directory>small")).toContainText(agents.length + " 位员工");
   await page.goto("/#overview");
   await summary.getByRole("button", {name:/^工作中员工/}).press("Space");
   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
   await page.reload();
   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
 
-  for (const [label, state, tab] of [["执行任务", "running", "任务列表"], ["待审批", "approval", "审批"]]) {
+  for (const [label, state] of [["执行任务", "running", "任务列表"], ["待审批", "approval", "审批"]]) {
     await page.goto("/#overview");
     const response = page.waitForResponse(r => {
       const url = new URL(r.url());
@@ -32,7 +32,7 @@ test("首页摘要沿用实际指标，键盘打开对应目录、执行列表�
     await summary.getByRole("button", {name:new RegExp("^" + label)}).press("Enter");
     expect((await response).ok()).toBeTruthy();
     await expect(page.getByLabel("任务状态")).toHaveValue(state);
-    await expect(page.getByRole("navigation",{name:"任务与工作流子导航"}).getByRole("button",{name:tab,exact:true})).toHaveAttribute("aria-current","page");
+    await expect(page.getByRole("navigation",{name:"页面导航"}).getByRole("button",{name:"任务列表",exact:true})).toHaveAttribute("aria-current","page");
   }
 });
 
@@ -64,11 +64,11 @@ test("项目摘要区分当前项目与其他项目的执行员工，零审批�
   const feed = page.locator("section").filter({has:page.getByRole("heading",{name:"任务动态",exact:true})});
   await expect(feed.locator(".item strong")).toHaveText([verification.title,active.title,failed.title,done.title]);
   await summary.getByRole("button",{name:/^团队员工/}).click();
-  await expect(page.locator(".min-panel .panel-title")).toContainText(members.length + " 位员工");
+  await expect(page.locator(".directory>small")).toContainText(members.length + " 位员工");
   await selectProject();
   await summary.getByRole("button",{name:/^工作中员工/}).press("Enter");
   await expect(page.getByLabel("状态过滤")).toHaveValue("执行中");
-  await expect(page.locator(".roster .person strong")).toHaveText([worker.name]);
+  await expect(page.locator(".directory .item a")).toHaveText([worker.name]);
   await selectProject();
   await summary.getByRole("button",{name:/^执行任务/}).click();
   await expect(page.getByLabel("项目过滤")).toHaveValue(project.id);

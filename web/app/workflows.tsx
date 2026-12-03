@@ -143,7 +143,7 @@ function Editor({ row, onSaved, onRun }: { row?: Row; onSaved: (id: string) => v
         </ReactFlow>
         {!nodes.length && <div className="canvas-empty"><GitBranch size={27}/><p>添加节点开始编辑流程</p></div>}
       </div>
-      <aside className="flow-side">
+      <aside className="flow-side" hidden={!selectedNode}><div className="panel-title"><small>节点配置</small><button type="button" onClick={()=>setChosen("")}>收起</button></div>
         <h2>节点设置</h2>{nodes.length>0&&<Field label="选择节点"><select value={chosen} onChange={e=>setChosen(e.target.value)}><option value="">选择要配置的节点</option>{nodes.map(n=><option key={n.id} value={n.id}>{n.data.spec.label}</option>)}</select></Field>}
         {selectedNode && nodes.length>1 && <details key={selectedNode.id}><summary>管理节点连线</summary>
           <Field label="连接到节点"><select value={edgeTarget} onChange={e=>setEdgeTarget(e.target.value)}>
@@ -200,5 +200,6 @@ function Editor({ row, onSaved, onRun }: { row?: Row; onSaved: (id: string) => v
         </form> : <Empty>在画布上选择节点。</Empty>}
       </aside>
     </div>
+    {row&&<details className="record"><summary>运行历史 · {matching.length}</summary>{matching.map(r=><button key={r.id} className="item" onClick={()=>onRun(r.id)}>{r.title} <Status status={r.status}/></button>)}</details>}
   </div>;
 }

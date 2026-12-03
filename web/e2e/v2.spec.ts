@@ -5,13 +5,14 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("驾驶舱指标跳转到对应筛选，员工名册可切换视图和筛选", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#overview");
   await page.getByText("运行诊断",{exact:true}).click();
   await page.getByRole("button", {name: /^异常任务/}).press("Enter");
   await expect(page.getByLabel("任务状态")).toHaveValue("failed");
   await page.getByLabel("搜索任务").fill("未匹配-" + Date.now());
   await expect(page.getByText("没有任务记录。")).toBeVisible();
-  await page.getByRole("button", { name:"AI 团队", exact:true }).first().press("Enter");
+  await page.goto("/#overview");
+  await page.getByRole("button", {name:/团队员工/}).first().press("Enter");
   await page.getByRole("button", {name:"列表", exact:true}).click();
   await expect(page.locator(".roster")).toHaveClass(/roster-list/);
   await page.getByLabel("状态过滤").selectOption("待命");

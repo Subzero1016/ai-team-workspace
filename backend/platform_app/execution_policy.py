@@ -45,7 +45,9 @@ def configurations(db, run):
 
 
 def limits_for(run, agent, project, connection):
-    entries = [row.data.get("limits", DEFAULTS) for row in (agent, project, connection) if row]
+    entries = [row.data.get("limits", DEFAULTS) for row in (project, connection) if row]
+    if "limits" in agent.data:
+        entries.append(agent.data["limits"])
     entries.append(run.data.get("limits", DEFAULTS))
     return {key: min(entry.get(key, DEFAULTS[key]) for entry in entries) for key in DEFAULTS}
 
@@ -67,7 +69,7 @@ def at_capacity(db, run, agent, project, connection):
         Run.id,
     )
     constraints = [
-        (Run.agent == agent.id, agent.data["limits"]["concurrency"]),
+        (Run.agent == agent.id, agent.data.get("limits", DEFAULTS)["concurrency"]),
         (model == connection.id, connection.data["limits"]["concurrency"]),
         (tree == scope, run.data["limits"]["concurrency"]),
     ]

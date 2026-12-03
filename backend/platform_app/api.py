@@ -2,7 +2,7 @@ import os
 from collections.abc import Generator
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
@@ -38,13 +38,20 @@ def get_db() -> Generator:
 DB = Annotated[DatabaseSession, Depends(get_db)]
 
 
-def selected_company(db: DB, x_workspace: Annotated[str, Header()] = "local"):
+def selected_company(db: DB, request: Request, x_workspace: Annotated[str, Header()] = "local"):
     root = organization()
     if identity.principal.get():
         return identity.managed_workspace(db, root, x_workspace)
     if x_workspace == "local":
         return root
-    workspace = get(db, root, "workspace", x_workspace)
+    from .db import Record
+
+    scope = select(Record).filter_by(org=root, kind="workspace", id=x_workspace)
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        scope = scope.with_for_update(read=True)
+    workspace = db.scalar(scope)
+    if not workspace or workspace.data.get("archived"):
+        raise HTTPException(404, "工作空间不存在或已归档")
     if workspace.data.get("managed"):
         raise HTTPException(403, "请通过身份网关访问此工作区")
     return workspace.id
@@ -94,7 +101,42 @@ def list_kind(db, org, kind, **scope):
 
 @app.get("/models")
 def list_models(db: DB, org: Org):
-    return [{**row, "native_tools": models.native_tools_enabled(row)} for row in list_kind(db, org, "model")]
+    default = next(iter(records(db, org, "default_model")), None)
+    return [{**row, "default": bool(default and default.data["model"] == row["id"]),
+             "native_tools": models.native_tools_enabled(row)} for row in list_kind(db, org, "model")]
+
+
+@app.put("/models/{key}/default")
+def default_model(key: str, db: DB, org: Org):
+    from sqlalchemy.dialects.postgresql import insert
+
+    from .db import Record
+
+    get(db, org, "model", key)
+    stmt = insert(Record).values(org=org, kind="default_model", key="default", data={"model": key})
+    db.execute(stmt.on_conflict_do_update(index_elements=["org", "kind", "key"], set_={"data": {"model": key}}))
+    audit(db, org, "model.default", target=key)
+    return {"id": key}
+
+
+@app.get("/models/{key}/available")
+def available_models(key: str, db: DB, org: Org):
+    import httpx
+
+    from .execution.provider_transport import provider_headers, provider_url
+
+    row = get(db, org, "model", key)
+    url = row.data["base_url"]
+    identity.check_service(url, "PLATFORM_MODEL_URLS")
+    try:
+        response = httpx.get(
+            provider_url(row.data, list_models=True), timeout=10, follow_redirects=False,
+            headers=provider_headers(row.data),
+        )
+        response.raise_for_status()
+        return {"models": [item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)]}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, "供应商未返回可用模型列表，请检查接口或手动填写模型 ID") from exc
 
 
 def model_data(payload, old=""):
@@ -184,7 +226,7 @@ def add_agent(payload: AgentInput, db: DB, org: Org):
             get(db, org, "model", key_id)
     from .capabilities import synchronize
 
-    row = put(db, org, "agent", payload.model_dump())
+    row = put(db, org, "agent", payload.model_dump(exclude={"limits"} if "limits" not in payload.model_fields_set else set()))
     synchronize(db, org, row, payload.tools)
     return view(row)
 
@@ -199,7 +241,7 @@ def edit_agent(key: str, payload: AgentInput, db: DB, org: Org):
 
     db.refresh(row, with_for_update=True)
     synchronize(db, org, row, payload.tools)
-    row.data = {**row.data, **payload.model_dump()}
+    row.data = {**row.data, **payload.model_dump(exclude={"limits"} if "limits" not in payload.model_fields_set else set())}
     audit(db, org, "agent.update", target=key)
     return view(row)
 
@@ -212,14 +254,16 @@ def duplicate_agent(key: str, db: DB, org: Org):
 
 @app.delete("/agents/{key}")
 def remove_agent(key: str, db: DB, org: Org):
-    from .db import Record, Run
+    from .collaboration import TERMINAL
+    from .db import Run
 
-    row = get(db, org, "agent", key)
-    if db.scalar(select(Run.id).filter_by(org=org, agent=key).limit(1)) or db.scalar(
-        select(Record.id).filter_by(org=org, agent=key).limit(1)
-    ):
-        raise HTTPException(409, "员工仍有关联记录，可在员工设置中停用")
-    db.delete(row)
+    row = get(db, org, "agent", key, lock=True)
+    if db.scalar(select(Run.id).filter_by(org=org, agent=key).where(Run.status.not_in(TERMINAL)).limit(1)):
+        raise HTTPException(409, "请先结束该员工的任务")
+    row.kind = "removed_agent"
+    row.data = {**row.data, "enabled": False}
+    for entry in records(db, org, "member", agent=key):
+        db.delete(entry)
     audit(db, org, "agent.delete", target=key)
     return {"ok": True}
 
@@ -238,6 +282,33 @@ def conversations(agent: str, db: DB, org: Org, project: str = ""):
     if project:
         get(db, org, "project", project)
     return list_kind(db, org, "conversation", agent=agent, project=project)
+
+
+@app.patch("/conversations/{key}")
+def rename_conversation(key: str, payload: ConversationInput, db: DB, org: Org):
+    row = get(db, org, "conversation", key, lock=True)
+    if row.agent != payload.agent or row.project != payload.project:
+        raise HTTPException(404, "会话范围不匹配")
+    row.data = {**row.data, "name": payload.name}
+    audit(db, org, "conversation.rename", target=key)
+    return view(row)
+
+
+@app.delete("/conversations/{key}")
+def remove_conversation(key: str, db: DB, org: Org):
+    from sqlalchemy import delete
+
+    from .collaboration import TERMINAL
+    from .db import Record, Run
+
+    row = get(db, org, "conversation", key, lock=True)
+    if db.scalar(select(Run.id).filter_by(org=org, conversation=key).where(Run.status.not_in(TERMINAL)).limit(1)):
+        raise HTTPException(409, "请先结束会话中的任务")
+    db.execute(delete(Record).where(Record.org == org, Record.parent == key,
+                                    Record.kind.in_(["chat", "chat_summary"])))
+    db.delete(row)
+    audit(db, org, "conversation.delete", target=key)
+    return {"id": key}
 
 
 @app.post("/conversations/{key}/chat/{message_id}/continue")

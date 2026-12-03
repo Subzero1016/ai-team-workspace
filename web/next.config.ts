@@ -9,6 +9,7 @@ const build = existsSync(path.join(root,"backend/platform_app/release.py"))
   : process.env.PLATFORM_BUILD_ID || "unidentified";
 
 const config: NextConfig = {
+  devIndicators: false,
   env: {NEXT_PUBLIC_PLATFORM_BUILD: build},
   generateBuildId: async () => build,
   output: "standalone",

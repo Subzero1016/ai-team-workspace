@@ -49,7 +49,7 @@ test("高级任务保留折叠字段并经正式入口提交",async({page,reques
   await expect(page.getByRole("status").filter({hasText:"已进入执行队列"})).toBeVisible();
 });
 
-for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
+for(const [width,height] of [[1440,900],[1280,800],[1920,1080]]){
   for(const theme of ["light","dark"]){
     test(`主要页面视觉与溢出 ${width} ${theme}`,async({page,request},info)=>{
       const agents=await (await request.get("/api/agents",{headers})).json();
@@ -61,16 +61,16 @@ for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
       await page.addInitScript(value=>localStorage.setItem("desk.theme",value),theme);
       const folder=process.env.UI_VISUAL_DIR||info.outputPath("screenshots");
       await mkdir(folder,{recursive:true});
-      for(const [name,hash] of Object.entries({工作台:"overview",员工列表:"employees",员工详情:"employees/"+agents[0].id,项目团队:"projects/"+projects[0].id,任务工作台:"tasks/"+runs[0].id,创建任务:"tasks/new",知识:"knowledge",MCP:"tools",Skills:"skills",工作流:"workflows",系统设置:"models",运行状态:"health"})){
+      for(const [name,hash] of Object.entries({工作台:"overview",员工列表:"employees/?",员工详情:"employees/"+agents[0].id,项目团队:"projects/"+projects[0].id,任务工作台:"tasks/"+runs[0].id,创建任务:"tasks/new",知识:"knowledge",MCP:"tools",Skills:"skills",工作流:"workflows",系统设置:"models",运行状态:"health"})){
         await page.goto("/#"+hash);
         await expect(page.locator(".shell")).toHaveAttribute("data-theme",theme);
-        const titles:Record<string,string>={工作台:"工作台",员工列表:"AI 员工",员工详情:"AI 员工",项目团队:"项目与团队",任务工作台:"任务工作台",创建任务:"任务工作台",知识:"记忆与知识",MCP:"工具中心",Skills:"Skills 库",工作流:"工作流",系统设置:"设置与模型",运行状态:"系统状态"};
-        await expect(page.locator("main h1")).toHaveText(titles[name]);
+        const titles:Record<string,string>={工作台:"工作台",员工列表:"员工目录",员工详情:agents[0].name,项目团队:"项目与团队",任务工作台:"任务工作台",创建任务:"任务工作台",知识:"记忆与知识",MCP:"工具中心",Skills:"Skills 库",工作流:"工作流",系统设置:"设置与模型",运行状态:"系统状态"};
+        await expect(page.getByRole("main").getByRole("heading",{name:titles[name],exact:true}).first()).toBeVisible();
         if(name==="工作台"){
           await expect(page.locator(".metrics-strip strong").first()).toHaveText(/^\d+$/);
           await expect(page.locator(".overview-grid .item").first()).toBeVisible();
         }
-        if(name==="员工列表")await expect(page.locator(".roster .person").first()).toBeVisible();
+        if(name==="员工列表")await expect(page.locator(".directory .item a").first()).toBeVisible();
         if(name==="MCP")await expect(page.locator(".tool-card").first()).toBeVisible();
         if(name==="Skills")await expect(page.locator("article.cap-item").first()).toBeVisible();
         if(name==="知识")await expect(page.getByLabel("知识所属项目").locator("option").nth(1)).toBeAttached();
@@ -79,7 +79,11 @@ for(const [width,height] of [[1440,900],[1280,800],[390,844]]){
         if(name==="员工详情")await expect(page.getByRole("heading",{name:agents[0].name,exact:true})).toBeVisible();
         if(name==="项目团队")await expect(page.getByRole("heading",{name:"团队负责人"})).toBeVisible();
         if(name==="任务工作台")await expect(page.getByRole("heading",{name:"任务检查器"})).toBeVisible();
-        if(name==="运行状态")await expect(page.getByText("三个服务版本一致",{exact:true})).toBeVisible();
+        if(name==="运行状态"){
+          const health = await (await request.get("/api/health")).json();
+          await expect(page.getByText("API 构建", {exact:true}).locator("..").locator("dd")).toHaveText(health.api_build);
+          await expect(page.getByText("Worker 构建", {exact:true}).locator("..").locator("dd")).toHaveText(health.worker_build);
+        }
         if(name==="工作流")await page.getByRole("button",{name:/双员工交接验收/}).first().click();
         await page.evaluate(()=>document.fonts.ready);
         await expect(page.locator("main")).not.toContainText(/\bNaN\b|\bundefined\b|Invalid Date/);
@@ -180,7 +184,7 @@ for(const composite of [false,true]){
     const flow=await (await saved).json();
     await page.reload();
     await page.getByRole("button",{name:new RegExp(name)}).click();
-    await page.getByLabel("选择节点").selectOption({label:"检查结果"});
+    await page.locator(".react-flow__node").filter({hasText:"检查结果"}).click();
     await expect(page.getByLabel("比较方式").first()).toHaveValue(composite?"and":"eq");
     const submitted=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().includes("/workflows/"+flow.id+"/run"));
     await page.getByRole("button",{name:"运行已保存版本"}).click();

@@ -18,8 +18,10 @@ from ..execution_policy import configurations
 from ..models import local_provider
 from .checkpoint import STEP, digest, live
 from .native_requests import finish_request, reserve_request
+from .provider_transport import ProviderResponseError
+from .provider_transport import provider as provider
 from .state import VerificationRequired
-from .streaming import STREAM, Draft, read_stream
+from .streaming import STREAM, Draft
 
 
 def context(db, run):
@@ -96,29 +98,6 @@ def object_transport(payload, mode):
     )
 
 
-def provider(config, payload, timeout):
-    secret = decrypt(config.get("secret", ""))
-    headers = {"Authorization": "Bearer " + secret} if secret else {}
-    with httpx.Client(timeout=timeout, trust_env=False) as client:
-        if config.get("streaming", True) and (receive := STREAM.get()):
-            with client.stream(
-                "POST",
-                config["base_url"].rstrip("/") + "/chat/completions",
-                headers=headers,
-                json={**payload, "stream": True, "stream_options": {"include_usage": True}},
-            ) as response:
-                response.raise_for_status()
-                if "text/event-stream" in response.headers.get("content-type", ""):
-                    return read_stream(response, receive)
-                response.read()
-                return response.json()
-        reply = client.post(
-            config["base_url"].rstrip("/") + "/chat/completions", headers=headers, json=payload
-        )
-        reply.raise_for_status()
-        return reply.json()
-
-
 class GovernedLLM(BaseLLM):
     run_id: str
     claim_id: str
@@ -186,7 +165,7 @@ class GovernedLLM(BaseLLM):
                 str(exc.detail)
                 if isinstance(exc, HTTPException)
                 else str(exc)
-                if isinstance(exc, (HookAborted, VerificationRequired))
+                if isinstance(exc, (HookAborted, VerificationRequired, ProviderResponseError))
                 else f"模型网关失败（{type(exc).__name__}）"
             )
             raise HookAborted(self._fault) from exc
@@ -396,7 +375,10 @@ class GovernedLLM(BaseLLM):
                 allowance -= excess
             messages = batch
         format_name = payload.get("response_format", {}).get("json_schema", {}).get("name")
-        payload, object_contract = object_transport(payload, config.get("structured_output", "json_schema"))
+        mode = {"anthropic": "json_schema", "deepseek": "json_object"}.get(
+            config["provider"], config.get("structured_output", "json_schema")
+        )
+        payload, object_contract = object_transport(payload, mode)
         messages = payload["messages"]
         window = config["context_window"]
 
@@ -533,6 +515,8 @@ class GovernedLLM(BaseLLM):
                         event(db, run, "tool_proposal_invalid", action="repair_read_proposal", tool=required)
                     return self._call(original_messages, tools, functions, schema, repair=True)
                 raise HookAborted("模型未提供合规的工具建议") from error
+        if config["provider"] == "anthropic" and payload.get("tool_choice") and not message["tool_calls"]:
+            raise HookAborted("Claude 未调用当前步骤要求的工具")
         if calls := message["tool_calls"]:
             if len(calls) != 1 or calls[0]["function"]["name"] not in self._wire:
                 raise HookAborted("供应商返回未授权或多个工具")

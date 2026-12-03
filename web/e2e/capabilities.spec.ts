@@ -16,8 +16,8 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
     id,
   );
   await page.goto("/#employees/" + agent.id);
-  await page.getByRole("button",{name:"管理能力"}).click();
-  await page.getByRole("button", { name: "Skills", exact: true }).click();
+  await page.getByRole("button",{name:"员工设置"}).click();
+  await page.getByRole("button", { name: "能力", exact: true }).click();
   await page.getByRole("button", { name: "新建 Skill" }).click();
   const name = "交付核验-" + Date.now();
   await page.getByLabel("Skill 名称").fill(name);
@@ -37,8 +37,13 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
     await page.screenshot({
       path: process.env.TEST_EVIDENCE_DIR + "/Skills.png",
     });
-  await page.getByRole("button", { name: "工具与 MCP", exact: true }).click();
-  await page.getByRole("button", { name: "连接只读示例" }).click();
+  await page.keyboard.press("Escape");
+  await page.goto("/#tools");
+  await page.getByRole("button",{name:"连接只读示例"}).click();
+  await expect(page.getByText("声明只读",{exact:true})).toBeVisible();
+  await page.goto("/#chat/"+agent.id);
+  await page.getByRole("button",{name:"员工设置"}).click();
+  await page.getByRole("button",{name:"能力",exact:true}).click();
   await expect(page.getByText("声明只读",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"授权此工具"}).click();
   await page.getByText("高级能力 · 回执与安全重放",{exact:true}).click();
@@ -51,7 +56,7 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
   ).toBeVisible();
   if (process.env.TEST_EVIDENCE_DIR)
     await page.locator("section.cap-section").filter({has:page.getByRole("heading",{name:"MCP 连接器"})}).screenshot({ path: process.env.TEST_EVIDENCE_DIR + "/MCP.png" });
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole("status").filter({hasText:"字符数 3"}).scrollIntoViewIfNeeded();
   expect(
     await page.evaluate(
@@ -60,7 +65,7 @@ test("员工独立绑定 Skill、预览命中、授权并实际测试 MCP", asyn
   ).toBe(true);
   if (process.env.TEST_EVIDENCE_DIR)
     await page.screenshot({
-      path: process.env.TEST_EVIDENCE_DIR + "/手机.png",
+      path: process.env.TEST_EVIDENCE_DIR + "/桌面工具授权.png",
     });
   await page.getByRole("button", { name: "撤销授权" }).click();
   await expect(page.getByRole("button", { name: "测试调用" })).toHaveCount(0);
@@ -88,9 +93,7 @@ test("远程 HTTP 登记策略与同范围授权",async({page,request})=>{
     await page.addInitScript(id=>sessionStorage.setItem("desk.company",id),workspace);
     const headers={"X-Workspace":workspace};
     const agent=await (await request.post("/api/agents",{headers,data:{name:"授权范围回归",role:"核对员"}})).json();
-    await page.goto("/#employees/"+agent.id);
-    await page.getByRole("button",{name:"管理能力"}).click();
-    await page.getByRole("button",{name:"工具与 MCP",exact:true}).click();
+    await page.goto("/#tools");
     await page.getByText("添加远程 HTTP 连接",{exact:true}).click();
     const name="HTTP 连接 "+Date.now();
     await page.getByLabel("服务名称").fill(name);
@@ -105,6 +108,7 @@ test("远程 HTTP 登记策略与同范围授权",async({page,request})=>{
     expect(methods).toEqual(expect.arrayContaining(["initialize","tools/list"]));
     await expect(page.getByText("条目号 · 示例", {exact:false})).toBeVisible();
     await page.getByRole("button",{name:"授权此工具"}).click();
+    await page.getByLabel("授权员工",{exact:true}).selectOption(agent.id);
     await page.getByLabel("调用额度").fill("3");
     await page.getByRole("button",{name:"保存授权"}).click();
     await page.getByRole("button",{name:"修改授权"}).click();

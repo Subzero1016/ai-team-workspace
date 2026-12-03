@@ -37,11 +37,11 @@ test("创建统一引擎任务，在刷新后核对步骤和模型用量", async
   const summary = page.getByLabel("分阶段用量");
   await expect(summary).toContainText("已知实际用量");
   await expect(summary).toContainText("汇总");
-  for(const theme of ["light","dark"]){
+  for(const theme of ["light","dark"] as const){
     await page.setViewportSize({width:1440,height:900});
-    if(theme==="dark") await page.getByRole("button",{name:"切换深浅主题"}).click();
-    for(const width of [1440,390]){
-      await page.setViewportSize({width,height:width===390?844:900});
+    await page.emulateMedia({colorScheme:theme});
+    for(const width of [1280,1440,1920]){
+      await page.setViewportSize({width,height:width===1280?800:width===1920?1080:900});
       await expect(page.locator(".shell")).toHaveAttribute("data-theme", theme);
       await summary.scrollIntoViewIfNeeded();
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBeTruthy();

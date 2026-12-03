@@ -512,7 +512,7 @@ export function McpGuide({
   employee?: Row;
   project?: string;
 }) {
-  const [step,setStep]=useState(1);
+  const [step,setStep]=useState(employee ? 2 : 1);
   const [connectionHint,setConnectionHint]=useState("");
   const [editing,setEditing]=useState<Row>();
   const [scope, setScope] = useState(initial),
@@ -566,7 +566,8 @@ export function McpGuide({
           </select>
         </Field>
       )}
-      <div className="area-tabs" aria-label="MCP 配置步骤">{["连接服务","选择工具","授权员工"].map((name,i)=><button key={name} aria-current={step===i+1?"step":undefined} disabled={i>0 && (!conn || (i===2 && !method))} onClick={()=>{setStep(i+1);setEditing(undefined);}}>{i+1} · {name}</button>)}</div>
+      {employee&&<><Field label="已接入的 MCP 服务"><select value={conn?.id||""} onChange={e=>{setKey(e.target.value);setChosen("");setStep(2);setEditing(undefined);}}>{servers.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></Field>{!servers.length&&<a href="#tools">前往系统设置接入服务</a>}</>}
+      <div className="area-tabs" aria-label="MCP 配置步骤">{["连接服务","选择工具","授权员工"].map((name,i)=>employee&&i===0?null:<button key={name} aria-current={step===i+1?"step":undefined} disabled={i>0 && (!conn || (i===2 && !method))} onClick={()=>{setStep(i+1);setEditing(undefined);}}>{i+1} · {name}</button>)}</div>
       {step===1 && <><p>使用 Streamable HTTP 服务地址测试连接，连接成功后自动发现工具。</p>
       <div className="toolbar">
         <button
@@ -710,7 +711,7 @@ export function McpGuide({
             <strong>{meta?.risk==="read"?"声明只读":meta?.effect==="write"?"可能写入":"风险未知"}</strong>
             <ToolParameters schema={catalog[method]}/>
             <div className="toolbar"><button className="primary" onClick={()=>{setEditing(undefined);setStep(3);}}>授权此工具</button>
-            <button onClick={()=>call("/mcp/"+conn.id+"/tools/"+encodeURIComponent(method)+q+"&enabled="+disabled.includes(method),"PATCH")}>{disabled.includes(method)?"启用动作":"停用动作"}</button></div></> : <Empty>未发现工具，请返回检查连接。</Empty>}</>}
+            {!employee&&<button onClick={()=>call("/mcp/"+conn.id+"/tools/"+encodeURIComponent(method)+q+"&enabled="+disabled.includes(method),"PATCH")}>{disabled.includes(method)?"启用动作":"停用动作"}</button>}</div></> : <Empty>未发现工具，请返回检查连接。</Empty>}</>}
           {step===3 && method && (
             <form
               className="form-grid" key={editing?.id || method}

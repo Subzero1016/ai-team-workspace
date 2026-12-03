@@ -2,32 +2,8 @@
 
 from crewai import Crew
 from crewai.flow.flow import Flow, listen, start
-from crewai.llms.providers.openai.completion import OpenAICompletion
 from crewai.utilities.task_output_storage_handler import TaskOutputStorageHandler
-from pydantic import PrivateAttr, model_validator
-
-
-class ConnectionCheckLLM(OpenAICompletion):
-    """One short completion for the model settings page."""
-
-    _usage_reported = PrivateAttr(default=False)
-
-    @model_validator(mode="after")
-    def _init_clients(self):
-        # The pinned provider lazily creates its sync client on the first call.
-        return self
-
-    def close(self):
-        if self._client is not None:
-            self._client.close()
-
-    def _extract_openai_token_usage(self, response):
-        receipt = getattr(response, "usage", None)
-        if receipt is not None and all(
-            isinstance(getattr(receipt, field, None), int) for field in ("prompt_tokens", "completion_tokens")
-        ):
-            self._usage_reported = True
-        return super()._extract_openai_token_usage(response)
+from pydantic import PrivateAttr
 
 
 class LocalReplay(TaskOutputStorageHandler):
