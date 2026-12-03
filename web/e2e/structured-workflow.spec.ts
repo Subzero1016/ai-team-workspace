@@ -1,0 +1,34 @@
+import { expect,test } from "@playwright/test";
+
+test("可视化配置组合条件并从已保存版本读取布尔与数值类型", async({page,request})=>{
+  const workspace=process.env.TEST_WORKSPACE!;
+  await page.addInitScript(id=>sessionStorage.setItem("desk.company",id),workspace);
+  await page.goto("/#workflows");
+  await page.getByLabel("流程名称").fill("条件验收 "+Date.now());
+  await page.getByRole("button",{name:"条件",exact:true}).click();
+  await page.getByLabel("判断方式").selectOption("rule");
+  await page.getByLabel("比较方式").selectOption("and");
+  await page.getByLabel("字段路径").fill("approved");
+  await page.getByLabel("值类型").selectOption("boolean");
+  await page.getByRole("button",{name:"添加条件"}).click();
+  await page.getByLabel("比较方式").nth(2).selectOption("gte");
+  await page.getByLabel("字段路径").nth(1).fill("score");
+  await page.getByLabel("比较值").fill("8");
+  await page.getByText("规则预览",{exact:true}).click();
+  await expect(page.locator(".flow-side pre")).toContainText('"approved"');
+  if(process.env.TEST_EVIDENCE_DIR)await page.locator(".flow-side").screenshot({path:process.env.TEST_EVIDENCE_DIR+"/组合条件.png"});
+  await page.getByRole("button",{name:"应用节点设置"}).click();
+  await page.getByRole("button",{name:"任务",exact:true}).click();
+  const members=await (await request.get("/api/agents",{headers:{"X-Workspace":workspace}})).json();
+  await page.getByLabel("执行员工").selectOption(members[0].id);
+  await page.getByRole("button",{name:"应用节点设置"}).click();
+  const nodes=page.locator(".react-flow__node");
+  await nodes.nth(1).locator(".source").dragTo(nodes.first().locator(".target"));
+  const saved=page.waitForResponse(r=>r.url().endsWith("/api/workflows")&&r.request().method()==="POST");
+  await page.getByRole("button",{name:"保存",exact:true}).click();
+  const response=await saved;
+  expect(response.ok(),await response.text()).toBeTruthy();
+  const flow=await response.json();
+  const versions=await (await request.get("/api/workflows/"+flow.id+"/versions",{headers:{"X-Workspace":workspace}})).json();
+  expect(versions[0].graph.nodes[0].condition).toMatchObject({op:"and",rules:[{op:"eq",path:"approved",value:false},{op:"gte",path:"score",value:8}]});
+});
