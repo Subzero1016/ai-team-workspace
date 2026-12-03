@@ -28,11 +28,15 @@ export function Spaces({
   const counts = info.data?.counts || {};
   function choose(row: Row) {
     select(row.id);
+    closeAction();
+  }
+  function closeAction() {
     act("");
     setPath("");
     setPurge(false);
   }
   async function mutate(kind: string, name: string) {
+    if (kind === "delete" && !target) return;
     const base = "/workspaces/" + id;
     const result =
       kind === "new"
@@ -41,7 +45,7 @@ export function Spaces({
           ? await call(base + "/clean", "POST")
           : kind === "delete"
             ? await call(base, "DELETE", {
-                name,
+                name: target?.name,
                 files_path: purge ? path : "",
               })
             : await call(
@@ -50,9 +54,7 @@ export function Spaces({
                 kind === "rename" ? { name } : { archived: kind === "archive" },
               );
     if (!result) return;
-    act("");
-    setPurge(false);
-    setPath("");
+    closeAction();
     if (kind === "new") switchSpace(result.id);
     else if (kind === "delete" || kind === "archive") {
       if (id === company) switchSpace("local");
@@ -141,7 +143,7 @@ export function Spaces({
               restore: "恢复空间",
             }[action] || "工作空间"
           }
-          close={() => act("")}
+          close={closeAction}
         >
           <form
             className="stack"
@@ -153,12 +155,8 @@ export function Spaces({
               );
             }}
           >
-            {["new", "rename", "delete"].includes(action) && (
-              <Field
-                label={
-                  action === "delete" ? "输入完整空间名称以确认" : "空间名称"
-                }
-              >
+            {["new", "rename"].includes(action) && (
+              <Field label="空间名称">
                 <input
                   name="name"
                   required
@@ -181,6 +179,7 @@ export function Spaces({
             {action === "restore" && <p>此空间将重新出现在切换列表中。</p>}
             {action === "delete" && (
               <>
+                <p>确认删除「{target?.name}」？</p>
                 <p>
                   将移除 {counts.agent || 0} 位员工、{info.data?.runs || 0}{" "}
                   个任务、{counts.conversation || 0}{" "}
@@ -209,14 +208,14 @@ export function Spaces({
               </>
             )}
             <footer>
-              <button type="button" onClick={() => act("")}>
+              <button type="button" onClick={closeAction}>
                 取消
               </button>
               <button
                 className={action === "delete" ? "danger" : "primary"}
-                disabled={busy || (purge && path !== info.data?.path)}
+                disabled={busy || (action === "delete" && !target) || (purge && path !== info.data?.path)}
               >
-                确认
+                {action === "delete" ? "确认删除" : "确认"}
               </button>
             </footer>
           </form>

@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 from native_fixture import invoke_tool, native_plan, ordinary_response, response, step
 from platform_app import connectors
-from platform_app.db import Run, Session, now
+from platform_app.db import Record, Run, Session, now
 from platform_app.execution import gateway
 from platform_app.worker import claim_one, execute, tick_once
 from test_platform import client as client
@@ -390,7 +390,7 @@ def test_approved_write_not_replayed_on_recovery(client, monkeypatch):
     )
 
 
-def test_lost_provider_receipt_requires_manual_retry(client, monkeypatch):
+def test_lost_provider_receipt_resumes_with_a_fresh_model_request(client, monkeypatch):
     key = setup(client)
     calls = []
 
@@ -410,6 +410,17 @@ def test_lost_provider_receipt_requires_manual_retry(client, monkeypatch):
     )
     assert client.post(f"/runs/{key}/control/retry").status_code == 409
     assert len(calls) == status(client, key)["calls"] == 1
+    monkeypatch.setattr(gateway, "provider", ordinary_response)
+    queued = post(client, f"/runs/{key}/control/resume")
+    assert queued["status"] == "queued" and not queued["verification_required"]
+    result = drain(client, [key])[0]
+    assert result["status"] == "success", result.get("error")
+    abandoned = events(client, key, "model_request_abandoned")
+    assert len(abandoned) == 1
+    with Session() as db:
+        row = db.get(Record, abandoned[0]["request_id"])
+        assert row.data["status"] == "abandoned" and row.data["reserved_input"] > 0
+        assert result["calls"] == 1 + len(events(client, key, "usage"))
 
 
 def test_stale_provider_failure_settled_once(client, monkeypatch):

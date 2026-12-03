@@ -156,7 +156,7 @@ def checked_state(db, run, row, expected_identity, segment):
         raise VerificationRequired("检查点无法解密或结构不完整") from exc
 
 
-def verify_pending_checkpoint(db, run):
+def verify_pending_checkpoint(db, run, *, required=True):
     from .gateway import context
 
     verify_sdk()
@@ -164,8 +164,10 @@ def verify_pending_checkpoint(db, run):
     segment = "memory" if run.data.get("memory_analysis") else "task"
     key = run.id + ":" + segment + (":" + str(revision) if revision else "")
     row = scoped(db, run, "native_checkpoint", key)
+    if not row and not required and key not in run.data.get("checkpoint_index", {}):
+        return
     if not row or row.id != run.data.get("checkpoint_id"):
-        raise VerificationRequired("已审批操作的原生检查点缺失")
+        raise VerificationRequired("原生检查点缺失或与登记记录不一致")
     scope = context(db, run)[2]
     checked_state(
         db,

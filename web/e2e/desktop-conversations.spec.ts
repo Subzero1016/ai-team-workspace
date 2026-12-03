@@ -88,26 +88,35 @@ test("从桌面对话创建员工、切换草稿并管理真实会话", async ({
   ).toBeVisible();
 });
 
-test("工作空间删除预览与键盘取消", async ({ page, request }) => {
+test("工作空间删除只需确认，仍可键盘取消", async ({ page, request }) => {
+  const name = "待复查空间-" + Date.now();
   const res = await request.post("/api/workspaces", {
-    data: { name: "待复查空间" },
+    data: { name },
   });
   const space = await res.json();
   await page.goto("/#spaces");
   const panel = page.locator(".space-management");
-  await panel.getByRole("button", { name: "待复查空间" }).last().click();
+  await panel.getByRole("button", { name, exact: true }).click();
   await expect(panel.getByText("成果存储目录")).toBeVisible();
   await panel.getByRole("button", { name: "删除空间" }).click();
   const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByRole("button", { name: "确认删除", exact: true });
+  await expect(dialog).toContainText(name);
   await expect(dialog).toContainText("将移除");
+  await expect(dialog.getByRole("textbox")).toHaveCount(0);
+  await expect(confirm).toBeEnabled();
   await expect(dialog.getByRole("checkbox")).not.toBeChecked();
   await dialog.getByRole("checkbox").check();
-  await expect(dialog.getByRole("button", { name: "确认" })).toBeDisabled();
+  await expect(confirm).toBeDisabled();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   expect(
     (await request.get("/api/workspaces/" + space.id + "/impact")).ok(),
   ).toBeTruthy();
+  await panel.getByRole("button", { name: "删除空间" }).click();
+  await confirm.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel.getByRole("button", { name, exact: true })).toHaveCount(0);
 });
 
 test("实际切换、关闭、归档及恢复空间，设置模型与外观", async ({

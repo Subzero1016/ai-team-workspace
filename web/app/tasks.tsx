@@ -298,13 +298,14 @@ function RunDetail({ run, rows }: { run: Row; rows: Row[] }) {
   const messages = useRows(`/projects/${run.project}/messages`, !!run.project, 1700).rows.filter(row => row.parent === run.id);
   const ledger=useRows("/runs/"+run.id+"/verification",Boolean(run.verification_required||run.verification_state)).rows;
   const evidence=ledger.filter(r=>r.operation===run.verification_operation);
-  const mayClose=evidence.some(r=>r.finding==="confirmed_written")&&!evidence.some(r=>r.finding==="confirmed_absent");
+  const reportedAbsent=evidence.some(r=>r.finding==="confirmed_absent");
+  const mayClose=evidence.some(r=>r.finding==="confirmed_written")&&!reportedAbsent;
   const graph = run.graph as { nodes?: { id: string; label: string }[] } | undefined;
   return <div className={"run-detail "+(inspecting?"":"inspector-closed")}><div className="stack run-main">
     <div className="panel-title"><div><h2>{run.title}</h2><small>{projects.find(p=>p.id===run.project)?.name || (run.project?"项目":"个人工作区")} · {employees.find(a=>a.id===run.agent)?.name || "工作流"} · {date(run.created)}</small></div><Status status={run.verification_required?"verification":run.status}/></div>
     <div className="toolbar">{(controls[run.status || ""] || []).filter(([key]) => (run.engine !== "legacy" || key === "cancel") && (key !== "retry" || !run.workflow))
-      .map(([key, label]) => <button className={key === "approve" ? "primary" : key === "cancel" || key === "reject" ? "danger" : ""}
-        disabled={busy || (Boolean(run.verification_required) && ["resume","retry"].includes(key))} key={key} onClick={() => key==="approve"?confirmApproval.current?.showModal():call(`/runs/${run.id}/control/${key}`, "POST")}>{label}</button>)}</div>
+      .map(([key, label]) => <button className={key === "approve" || key === "resume" ? "primary" : key === "cancel" || key === "reject" ? "danger" : ""}
+        disabled={busy || (Boolean(run.verification_required) && key === "retry")} key={key} onClick={() => key==="approve"?confirmApproval.current?.showModal():call(`/runs/${run.id}/control/${key}`, "POST")}>{label}</button>)}</div>
     {run.status==="paused" && typeof run.verification_operation==="string" && String((run.pending as Row)?.tool||"").startsWith("mcp.") && <form className="record stack" onSubmit={async e=>{
       const form=e.currentTarget, d=fields(e);
       if(await call("/runs/"+run.id+"/verification","POST",{operation:run.verification_operation, finding:string(d,"finding"), reference:string(d,"reference")})) form.reset();
@@ -313,7 +314,7 @@ function RunDetail({ run, rows }: { run: Row; rows: Row[] }) {
       <Field label="外部证据位置或流水号"><input name="reference" minLength={3} maxLength={512} required/></Field>
       <button disabled={busy}>登记证据</button></form>}
     {!!ledger.length&&<details><summary>核验记录（{ledger.length}）</summary>{ledger.map(r=><article className="record" key={r.id}><strong>{{confirmed_written:"已查到写入",confirmed_absent:"已报告未写入",inconclusive:"证据不足",verified_receipt:"可信回执已核实"}[String(r.finding)]||"核验记录"}</strong><p>{String(r.reference||"服务端回执")} · {date(r.created)}</p><small>{String(r.actor)} · 操作 {String(r.operation)} · 审批 {String(r.approval)}</small></article>)}</details>}
-    {!!run.verification_required&&!!run.verification_operation&&<div className="record"><p>{mayClose?"可向原服务查询回执。核实原操作和结果后继续剩余步骤。":"证据不足或存在冲突；可继续登记证据，或取消任务归档。"}</p><button disabled={busy||!mayClose} onClick={()=>call("/runs/"+run.id+"/verification/close","POST",{operation:run.verification_operation})}>核实回执并结案</button></div>}
+    {!!run.verification_required&&!!run.verification_operation&&<div className="record"><p>{reportedAbsent?"已有未写入记录，请先核对外部操作状态。":"点击「继续」向原服务查询回执。核实后将继续剩余步骤。"}</p><button disabled={busy||!mayClose} onClick={()=>call("/runs/"+run.id+"/verification/close","POST",{operation:run.verification_operation})}>核实回执并结案</button></div>}
     <dialog ref={confirmApproval} aria-label="审批请求"><div className="panel-title"><h2>审批请求</h2><button onClick={()=>confirmApproval.current?.close()}>关闭</button></div><p>{employees.find(a=>a.id===run.agent)?.name} · {String(run.operation_label||(run.pending as Row)?.action||"操作")}</p><p>任务 · {run.title}</p><p>风险 · {riskLabel}</p><p>授权范围 · {approvalScope==="once"?"仅本次":approvalScope==="task"?"本任务内的相同参数":"本项目与员工下的相同参数，七天有效"}</p><p>参数字段 · {Object.entries(((run.pending as Row)?.argument_summary || {}) as Record<string,string>).map(([name,summary])=>name+"（"+summary+"）").join("、")||"无"}</p><button className="primary" disabled={busy||run.status!=="approval"} onClick={async()=>{if(await call("/runs/"+run.id+"/control/approve?scope="+approvalScope,"POST"))confirmApproval.current?.close();}}>确认批准</button></dialog>
     {run.status === "approval" && <div className="record"><strong>待审批操作</strong><p>{String(run.operation_label || (run.pending as Row)?.tool || (run.pending as Row)?.action || "授权请求")}</p>{reusableScope&&<Field label="审批有效范围"><select value={approvalScope} onChange={e=>setApprovalScope(e.target.value)}><option value="once">仅本次</option><option value="task">本任务内相同参数</option><option value="week">同一员工和项目下相同参数 · 7 天</option></select></Field>}</div>}
     {Boolean(run.verification_required) && <div className="notice" role="status"><strong>等待人工核验</strong><p>{String(run.error || "请核对执行记录与服务端回执。")}</p></div>}

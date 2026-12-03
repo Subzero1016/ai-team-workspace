@@ -153,4 +153,6 @@ pytest 默认创建独立的 PostgreSQL 批次。浏览器测试要求开发或�
 
 模型回执未知、授权发生变化或检查点与账本不一致时，任务显示「等待人工核实」。MCP 写入结果不明时，Worker 保留原操作 ID。服务须声明 `agent-platform/receipt-resource-v1` 和持久幂等协议，授权须显式允许按键恢复，才能读取 `receipt://operations/{operation_id}`。只读资源返回 JSON，包含 `status=completed`、`operation`、`tool`、`args_digest` 和字符串 `result`。参数摘要使用服务端与平台一致的排序键紧凑 JSON 的 SHA-256。无法核实的任务保留在人工核验状态。
 
+可在任务详情直接点击「继续」。模型回执缺失时，协作台保留原请求的预算记录并重试模型。外部操作结果不明时，协作台按原操作 ID 查询可信回执，核实后继续剩余步骤。
+
 隔离环境的完整测试命令、服务端写入次数和桌面及手机截图见[本轮整改报告](deliverables/final-review/整改报告.md)。

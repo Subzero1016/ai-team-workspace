@@ -13,8 +13,8 @@ from ..execution_policy import configurations, deadline_for, limits_for, reserve
 from .state import transaction_run
 
 
-def has_unresolved_receipts(db, run, *, current_claim=None):
-    unresolved = select(Record.id).where(
+def unresolved_requests(run):
+    return select(Record).where(
         Record.org == run.org,
         Record.project == run.project,
         Record.agent == run.agent,
@@ -23,6 +23,10 @@ def has_unresolved_receipts(db, run, *, current_claim=None):
         Record.data["engine"].as_string() == "crewai.agent_executor",
         Record.data["status"].as_string().in_(["reserved", "unknown"]),
     )
+
+
+def has_unresolved_receipts(db, run, *, current_claim=None):
+    unresolved = unresolved_requests(run).with_only_columns(Record.id)
     if current_claim:
         unresolved = unresolved.where(
             (Record.data["status"].as_string() == "unknown")
@@ -34,6 +38,15 @@ def has_unresolved_receipts(db, run, *, current_claim=None):
 def ensure_receipts(db, run, *, current_claim=None):
     if has_unresolved_receipts(db, run, current_claim=current_claim):
         raise HTTPException(409, "模型请求缺少确定回执，请人工核对")
+
+
+def abandon_unconfirmed_requests(db, run):
+    # A fresh model request can regenerate text. Keep the earlier attempt's
+    # reservation in the budget and release only its replay key.
+    for row in db.scalars(unresolved_requests(run).with_for_update()):
+        row.key = None
+        row.data = {**row.data, "status": "abandoned"}
+        event(db, run, "model_request_abandoned", request_id=row.id)
 
 
 def reserve_request(run_id, claim, tokens, window, output, phase, *, operation=None, guard=None, retry=False):
@@ -111,6 +124,8 @@ def finish_request(run_id, reservation, started, response=None, *, receipt=None,
         ).hexdigest()
         if not row or row.data["run"] != run_id:
             raise ValueError("请求回执与预留记录不匹配")
+        if row.data["status"] == "abandoned":
+            return
         if row.data.get("settlement_digest") == signature:
             return
         if row.data["status"] != "reserved":

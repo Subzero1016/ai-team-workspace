@@ -168,7 +168,7 @@ def test_approved_action_and_model_receipts_survive_new_claim(client, monkeypatc
     assert client.post(f"/runs/{key}/control/approve").status_code == 409
 
 
-def test_unknown_model_receipt_survives_retry(client, monkeypatch):
+def test_unknown_model_receipt_stays_paused_after_another_timeout(client, monkeypatch):
     key = setup(client)
     requests = []
 
@@ -180,11 +180,13 @@ def test_unknown_model_receipt_survives_retry(client, monkeypatch):
     tick_once()
     run = client.get("/runs/" + key).json()
     assert run["status"] == "paused" and run["verification_required"]
-    for action in ("resume", "retry"):
-        assert client.post(f"/runs/{key}/control/{action}").status_code == 409
+    assert client.post(f"/runs/{key}/control/retry").status_code == 409
     assert not tick_once()
-    assert len(requests) == 1
-    assert client.get("/runs/" + key).json()["calls"] == 1
+    assert post(client, f"/runs/{key}/control/resume")["status"] == "queued"
+    assert tick_once()
+    run = client.get("/runs/" + key).json()
+    assert run["status"] == "paused" and run["verification_required"]
+    assert len(requests) == run["calls"] == 2
 
 
 def test_hard_exit_after_first_observation(client, monkeypatch):

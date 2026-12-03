@@ -441,12 +441,13 @@ def test_committed_mcp_write_survives_worker_loss(client, monkeypatch, keyed, re
             )
 
 
-@pytest.mark.parametrize("failure", ["delayed", "revoked"])
+@pytest.mark.parametrize("failure", ["delayed", "revoked", "resume"])
 def test_uncertain_write_cannot_be_redispatched(client, monkeypatch, failure):
     evidence = DATA / "mcp-write-recovery" / (failure + "-" + os.environ["PLATFORM_ORG"])
     evidence.mkdir(parents=True)
     path = evidence / "late.sqlite3"
-    with service(path, keyed=True, read_only=False, post_failure=failure) as (origin, committed, release):
+    post_failure = "revoked" if failure == "resume" else failure
+    with service(path, keyed=True, read_only=False, post_failure=post_failure) as (origin, committed, release):
         monkeypatch.setenv("PLATFORM_MCP_URLS", origin + "/mcp")
         model = post(
             client, "/models", name="回执模型", model="fixture", base_url=origin + "/v1", context_window=32000
@@ -473,6 +474,15 @@ def test_uncertain_write_cannot_be_redispatched(client, monkeypatch, failure):
             until(lambda: state()["status"] == "paused", worker=worker)
             op = state()["verification_operation"]
             url = f"/runs/{key}/verification"
+            if failure == "resume":
+                assert committed.is_set()
+                queued = post(client, f"/runs/{key}/control/resume")
+                assert queued["status"] == "queued" and not queued["verification_required"]
+                until(lambda: state()["status"] == "success", worker=worker)
+                assert rows(path, "lookups") == [{"operation": op}]
+                assert len(rows(path, "writes")) == len(rows(path, "arrivals")) == 1
+                assert client.get(url).json()[0]["finding"] == "verified_receipt"
+                return
             if failure == "delayed":
                 assert rows(path, "entries") == []
                 finding = "confirmed_absent"

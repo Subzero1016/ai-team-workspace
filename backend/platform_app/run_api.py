@@ -282,6 +282,11 @@ class CloseVerification(BaseModel):
 
 @app.post("/runs/{key}/verification/close")
 def close_verification(key: str, value: CloseVerification, db: DB, org: Org):
+    run = run_for(db, org, key, lock=True)
+    return view(resolve_mcp_verification(db, run, value.operation, require_evidence=True))
+
+
+def resolve_mcp_verification(db, run, op, *, require_evidence):
     from datetime import datetime
 
     from . import connectors
@@ -290,10 +295,9 @@ def close_verification(key: str, value: CloseVerification, db: DB, org: Org):
     from .execution.state import VerificationRequired
     from .execution_policy import configurations
 
-    run = run_for(db, org, key, lock=True)
-    op = value.operation
+    org, key = run.org, run.id
     if previous := scoped(db, run, "mcp_resolution", op):
-        return view(previous)
+        return previous
     if (
         run.status != "paused"
         or not run.data.get("verification_required")
@@ -316,7 +320,7 @@ def close_verification(key: str, value: CloseVerification, db: DB, org: Org):
     findings = {n.data["finding"] for n in notes}
     if "confirmed_absent" in findings:
         raise HTTPException(409, "未写入证据不能排除延迟提交；请核查冲突或取消归档")
-    if "confirmed_written" not in findings:
+    if require_evidence and "confirmed_written" not in findings:
         raise HTTPException(409, "请先登记已查到写入的证据")
     agent, _, _, _ = configurations(db, run)
     try:
@@ -361,7 +365,44 @@ def close_verification(key: str, value: CloseVerification, db: DB, org: Org):
     )
     event(db, run, "verification_closed", operation=op, approval=approval.id, evidence=result.id)
     audit(db, org, "mcp.verification_closed", target=key, project=run.project, agent=run.agent, operation=op)
-    return view(result)
+    return result
+
+
+def resume_after_verification(db, run):
+    from .execution.actions import verify_approval
+    from .execution.checkpoint import ENGINE, verify_pending_checkpoint, verify_recorded_receipts
+    from .execution.native_requests import abandon_unconfirmed_requests
+    from .execution.state import VerificationRequired
+    from .execution_policy import configurations
+
+    if run.data.get("engine") != ENGINE or run.data.get("workflow"):
+        raise HTTPException(409, "当前执行记录无法恢复，请核对任务详情")
+    approval_id = run.data.get("approval")
+    pending = run.data.get("pending") or {}
+    try:
+        configurations(db, run)
+        approval = get(db, run.org, "approval", approval_id, parent=run.id) if approval_id else None
+        if approval and approval.data["status"] == "dispatching":
+            if not pending.get("tool", "").startswith("mcp."):
+                raise VerificationRequired("外部操作可能已执行，原服务没有可查询的回执")
+            resolve_mcp_verification(db, run, run.data.get("active_operation"), require_evidence=False)
+            return "queued"
+
+        if pending:
+            if not approval or approval.data["status"] not in {"pending", "approved"}:
+                raise VerificationRequired("待执行操作没有有效审批")
+            verify_approval(run, approval)
+
+        abandon_unconfirmed_requests(db, run)
+        verify_recorded_receipts(db, run)
+        verify_pending_checkpoint(db, run, required=bool(pending and pending["action"] != "return_result"))
+    except VerificationRequired as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except HTTPException as exc:
+        raise HTTPException(409, str(exc.detail)) from exc
+
+    run.data = {**run.data, "verification_required": False, "verification_state": "resumed", "error": ""}
+    return "approval" if approval and approval.data["status"] == "pending" else "queued"
 
 
 @app.post("/runs/{key}/control/{action}")
@@ -379,8 +420,12 @@ def control(key: str, action: str, db: DB, org: Org, scope: Literal["once", "tas
     }
     if action not in transitions or row.status not in transitions[action][0]:
         raise HTTPException(409, "当前状态不允许该操作")
-    if action in {"resume", "retry"} and row.data.get("verification_required"):
+    next_status = transitions[action][1]
+    if action == "retry" and row.data.get("verification_required"):
         raise HTTPException(409, "运行结果待核实，请先核对执行记录")
+    if action == "resume" and row.data.get("verification_required"):
+        row.data = {**row.data, "retried_at": now().isoformat()}
+        next_status = resume_after_verification(db, row)
     if action in {"approve", "reject"}:
         consent = get(db, org, "approval", row.data.get("approval", ""), parent=key)
         if action == "approve":
@@ -480,7 +525,7 @@ def control(key: str, action: str, db: DB, org: Org, scope: Literal["once", "tas
             "pending": None,
             "retried_at": now().isoformat(),
         }
-    row.status = transitions[action][1]
+    row.status = next_status
     row.claim = ""
     row.lease_until = None
     event(db, row, row.status, action=action)
