@@ -83,7 +83,7 @@ export function Tasks({ initial }: { initial: string }) {
   const { rows, loading, error } = useRows(`/runs?${project === "*" ? "all_projects=true" : "project=" + project}&state=${filter}&agent=${owner}&offset=${offset}&q=${encodeURIComponent(query)}&priority=${priority}`, true, 1100);
   const listed = rows.find(row => row.id === id);
   const detail = useResource<Row>("/runs/" + id, 1100, !!id && !listed);
-  const active = listed || (id ? detail.data : rows[0]);
+  const active = listed || (id ? detail.data : undefined);
   const ids = new Set(rows.map(row => row.id));
   const children = new Map<string, Row[]>();
   for (const row of rows) {
@@ -97,15 +97,15 @@ export function Tasks({ initial }: { initial: string }) {
       <div><strong>{row.title}</strong><small>{date(row.created)}</small></div><Status status={row.verification_required?"verification":row.status}/></button>
       {children.get(row.id)?.map(child => item(child, depth + 1))}</div>;
   }
-  return <><Title title="任务工作台" detail="分派任务，追踪子任务、审批、日志和交付成果。">
+  return <><Title title="任务工作台">
     <Button onClick={() => {setCreating(true);setListOpen(false);setQueued("");}}><Plus size={17}/>分派任务</Button></Title>
     <div className="segmented"><button aria-expanded={listOpen} onClick={()=>setListOpen(!listOpen)}>{listOpen?"收起任务列表":"展开任务列表"}</button><button aria-pressed={!board} onClick={()=>setBoard(false)}>任务列表</button><button aria-pressed={board} onClick={()=>setBoard(true)}>状态看板</button></div>
     {board&&<section className="board">{["queued","waiting","running","approval","success","failed","paused","cancelled"].map(s=><div key={s}><h2><Status status={s}/> <small>{rows.filter(r=>r.status===s).length}</small></h2>{rows.filter(r=>r.status===s).slice(0,16).map(r=><button key={r.id} className="item" onClick={()=>{setId(r.id);setBoard(false);setCreating(false);history.replaceState(null,"","#tasks/"+r.id);}}><div><strong>{r.title}</strong><small>{agents.find(a=>a.id===r.agent)?.name||"工作流"} · {r.priority==="high"?"高":r.priority==="low"?"低":"普通"}优先级</small></div></button>)}</div>)}</section>}
     {queued && <p role="status" className="queue-notice">{queued} 已进入执行队列</p>}
     <div className={"split tasks-split"+(listOpen?"":" list-closed")}><aside hidden={!listOpen} className="card panel list-pane">
       <input aria-label="搜索任务" placeholder="搜索任务标题" value={query} maxLength={120} onChange={e=>{setQuery(e.target.value);setOffset(0);setId("");}}/>
-      <button className="mobile-filters" aria-expanded={filtersOpen} onClick={()=>setFiltersOpen(!filtersOpen)}>筛选（{[priority,owner,filter,project!=="*"].filter(Boolean).length}）</button>
-      <div className={"task-filters "+(filtersOpen?"expanded":"")}><Field label="优先级筛选"><select value={priority} onChange={e=>{setPriority(e.target.value);setOffset(0);setId("");}}><option value="">全部优先级</option><option value="high">高</option><option value="normal">普通</option><option value="low">低</option></select></Field>
+      <button aria-expanded={filtersOpen} onClick={()=>setFiltersOpen(!filtersOpen)}>筛选（{[priority,owner,filter,project!=="*"].filter(Boolean).length}）</button>
+      <div className="task-filters" hidden={!filtersOpen}><Field label="优先级筛选"><select value={priority} onChange={e=>{setPriority(e.target.value);setOffset(0);setId("");}}><option value="">全部优先级</option><option value="high">高</option><option value="normal">普通</option><option value="low">低</option></select></Field>
       <Field label="项目过滤"><select value={project} onChange={e => { setId(""); setOffset(0); setProject(e.target.value); }}><option value="*">所有项目</option><option value="">个人工作区</option>
         {projects.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></Field>
       <div className="filter-row"><select aria-label="任务状态" value={filter} onChange={e=>{setFilter(e.target.value);setOffset(0);setId("");}}><option value="">全部状态</option>{["queued","waiting","running","approval","paused","success","failed","cancelled","skipped"].map(s=><option key={s} value={s}>{statusText[s]}</option>)}</select><select aria-label="负责人筛选" value={owner} onChange={e=>{setOwner(e.target.value);setOffset(0);setId("");}}><option value="">全部员工</option>{agents.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
@@ -200,8 +200,7 @@ function PlanDetail({ run, events }: { run: Row; events: Row[] }) {
   if (!plan?.steps?.length) return <Empty>暂无计划步骤</Empty>;
   return <section className="record" aria-label="任务计划">
     <h3>任务计划</h3>
-    <p>{labels[plan?.phase || "unplanned"] || plan.phase} · {planVersion(plan.plan_version)} · 重规划 {metric(plan?.replan_count)} · 模型调用 {metric(run.calls)} 次</p>
-    {plan?.reason&&<p>重规划原因 · {plan.reason}</p>}
+    <p>{labels[plan.phase] || plan.phase}</p>
     {!!plan?.steps.length && <ol>{plan.steps.map(step =>
       <li key={step.id} aria-current={step.id === plan.active_step_id ? "step" : undefined}>
         <strong>{step.description}</strong> · {step.status === "completed" ? "已完成" : ["active","running"].includes(step.status) ? "执行中" : step.status === "failed" ? "失败" : step.status === "pending" ? "待执行" : step.status}
@@ -209,7 +208,9 @@ function PlanDetail({ run, events }: { run: Row; events: Row[] }) {
         {step.expected_result && <p>验收目标 · {step.expected_result}</p>}
         {step.result && <p>结果 · {step.result}</p>}
       </li>)}</ol>}
-    {!!calls.length && <details><summary>规划调用明细（{calls.length}）</summary>
+    {!!calls.length && <details><summary>规划详情</summary>
+      <p>{planVersion(plan.plan_version)} · 重规划 {metric(plan.replan_count)} 次 · 模型调用 {metric(run.calls)} 次</p>
+      {plan.reason && <p>{plan.reason}</p>}
       {calls.map(e => <p key={e.id}>{e.phase === "replanning" ? "重规划" : "初始规划"} · {planVersion(e.version,e.version_state)}
         {" · "}{e.provider_usage === true ? `实际用量 · 输入 ${metric(e.input_tokens)} / 输出 ${metric(e.output_tokens)} Token · 费用 ${metric(e.cost)}` : "供应商未提供实际用量与费用"}
         {" · "}{validMetric(e.milliseconds) ? e.milliseconds + " ms" : "耗时未知"}</p>)}
@@ -223,6 +224,7 @@ function UsageDetail({ run, events }: {run: Row; events: Row[]}) {
   const ledger = useResource<{calls:number;tokens:number;reserved_tokens:number;accounted_cost:number;limits:{max_calls?:number;max_tokens?:number;max_cost?:number}}>(budgetPath, run.status==="running"?2500:false);
   const budget = ledger.data?.limits;
   const stages: Record<string,string> = {
+    routing:"选择处理方式",
     direct:"执行", unplanned:"制定计划", planning:"制定计划", executing:"执行", execution:"执行",
     observation:"检查", replanning:"调整计划", finalizing:"汇总", synthesis:"汇总", unknown:"阶段未知",
   };
@@ -296,32 +298,18 @@ function RunDetail({ run, rows }: { run: Row; rows: Row[] }) {
     .sort((a, b) => Number(a.id) - Number(b.id));
   const nodes = (run.nodes || {}) as Record<string, { status: string; run?: string; branch?: string; reason?:string; blocked_by?:string[]; acceptance?:{status:string; corrections:number; reason:string} }>;
   const messages = useRows(`/projects/${run.project}/messages`, !!run.project, 1700).rows.filter(row => row.parent === run.id);
-  const ledger=useRows("/runs/"+run.id+"/verification",Boolean(run.verification_required||run.verification_state)).rows;
-  const evidence=ledger.filter(r=>r.operation===run.verification_operation);
-  const reportedAbsent=evidence.some(r=>r.finding==="confirmed_absent");
-  const mayClose=evidence.some(r=>r.finding==="confirmed_written")&&!reportedAbsent;
   const graph = run.graph as { nodes?: { id: string; label: string }[] } | undefined;
   return <div className={"run-detail "+(inspecting?"":"inspector-closed")}><div className="stack run-main">
     <div className="panel-title"><div><h2>{run.title}</h2><small>{projects.find(p=>p.id===run.project)?.name || (run.project?"项目":"个人工作区")} · {employees.find(a=>a.id===run.agent)?.name || "工作流"} · {date(run.created)}</small></div><Status status={run.verification_required?"verification":run.status}/></div>
     <div className="toolbar">{(controls[run.status || ""] || []).filter(([key]) => (run.engine !== "legacy" || key === "cancel") && (key !== "retry" || !run.workflow))
       .map(([key, label]) => <button className={key === "approve" || key === "resume" ? "primary" : key === "cancel" || key === "reject" ? "danger" : ""}
         disabled={busy || (Boolean(run.verification_required) && key === "retry")} key={key} onClick={() => key==="approve"?confirmApproval.current?.showModal():call(`/runs/${run.id}/control/${key}`, "POST")}>{label}</button>)}</div>
-    {run.status==="paused" && typeof run.verification_operation==="string" && String((run.pending as Row)?.tool||"").startsWith("mcp.") && <form className="record stack" onSubmit={async e=>{
-      const form=e.currentTarget, d=fields(e);
-      if(await call("/runs/"+run.id+"/verification","POST",{operation:run.verification_operation, finding:string(d,"finding"), reference:string(d,"reference")})) form.reset();
-    }}><strong>人工核验</strong><small>操作 {run.verification_operation}。核验记录关联本次操作，提交后任务保持暂停。</small>
-      <Field label="核验结果"><select name="finding"><option value="inconclusive">证据不足</option><option value="confirmed_written">已查到写入</option><option value="confirmed_absent">已核实无写入</option></select></Field>
-      <Field label="外部证据位置或流水号"><input name="reference" minLength={3} maxLength={512} required/></Field>
-      <button disabled={busy}>登记证据</button></form>}
-    {!!ledger.length&&<details><summary>核验记录（{ledger.length}）</summary>{ledger.map(r=><article className="record" key={r.id}><strong>{{confirmed_written:"已查到写入",confirmed_absent:"已报告未写入",inconclusive:"证据不足",verified_receipt:"可信回执已核实"}[String(r.finding)]||"核验记录"}</strong><p>{String(r.reference||"服务端回执")} · {date(r.created)}</p><small>{String(r.actor)} · 操作 {String(r.operation)} · 审批 {String(r.approval)}</small></article>)}</details>}
-    {!!run.verification_required&&!!run.verification_operation&&<div className="record"><p>{reportedAbsent?"已有未写入记录，请先核对外部操作状态。":"点击「继续」向原服务查询回执。核实后将继续剩余步骤。"}</p><button disabled={busy||!mayClose} onClick={()=>call("/runs/"+run.id+"/verification/close","POST",{operation:run.verification_operation})}>核实回执并结案</button></div>}
     <dialog ref={confirmApproval} aria-label="审批请求"><div className="panel-title"><h2>审批请求</h2><button onClick={()=>confirmApproval.current?.close()}>关闭</button></div><p>{employees.find(a=>a.id===run.agent)?.name} · {String(run.operation_label||(run.pending as Row)?.action||"操作")}</p><p>任务 · {run.title}</p><p>风险 · {riskLabel}</p><p>授权范围 · {approvalScope==="once"?"仅本次":approvalScope==="task"?"本任务内的相同参数":"本项目与员工下的相同参数，七天有效"}</p><p>参数字段 · {Object.entries(((run.pending as Row)?.argument_summary || {}) as Record<string,string>).map(([name,summary])=>name+"（"+summary+"）").join("、")||"无"}</p><button className="primary" disabled={busy||run.status!=="approval"} onClick={async()=>{if(await call("/runs/"+run.id+"/control/approve?scope="+approvalScope,"POST"))confirmApproval.current?.close();}}>确认批准</button></dialog>
     {run.status === "approval" && <div className="record"><strong>待审批操作</strong><p>{String(run.operation_label || (run.pending as Row)?.tool || (run.pending as Row)?.action || "授权请求")}</p>{reusableScope&&<Field label="审批有效范围"><select value={approvalScope} onChange={e=>setApprovalScope(e.target.value)}><option value="once">仅本次</option><option value="task">本任务内相同参数</option><option value="week">同一员工和项目下相同参数 · 7 天</option></select></Field>}</div>}
-    {Boolean(run.verification_required) && <div className="notice" role="status"><strong>等待人工核验</strong><p>{String(run.error || "请核对执行记录与服务端回执。")}</p></div>}
+    {run.status === "paused" && Boolean(run.verification_required) && <p role="status">{String(run.error || "请核对任务进度，确认后点击继续。")}</p>}
     {!run.verification_required && ["queued","running","paused"].includes(run.status||"") && !Boolean(run.workflow) && !Boolean(run.pending) && <form className="inline" onSubmit={async e=>{e.preventDefault();if(await call("/runs/"+run.id+"/steer","POST",{text:guidance}))setGuidance("");}}><input required maxLength={4000} aria-label="补充指令" placeholder="向当前任务补充要求" value={guidance} onChange={e=>setGuidance(e.target.value)}/><button disabled={busy}>补充指令</button></form>}
     {!run.verification_required && ["failed","cancelled"].includes(run.status||"")&&!!run.project&&!run.parent&&!Boolean(run.conversation)&&!Boolean(run.workflow)&&<form className="inline" onSubmit={async e=>{const d=fields(e);const row=await call("/runs/"+run.id+"/reassign","POST",{agent:string(d,"agent")});if(row)location.hash="tasks/"+row.id;}}><select aria-label="重新分派给" name="agent" required><option value="">选择接手员工</option>{employees.filter(a=>a.id!==run.agent&&team.some(m=>m.agent===a.id)).map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><button>重新分派</button></form>}
     {run.status==="waiting" && <p role="status">正在等待上游任务，请查看计划和依赖状态。</p>}
-    {run.status==="paused" && !run.verification_required && <p role="status">任务已暂停。核对进度后可以继续或取消。</p>}
     {run.status==="failed" && <div className="notice">执行未完成，请查看失败节点或时间线。{!!run.error && <details><summary>错误详情</summary>{String(run.error)}</details>}</div>}
     {!!run.instruction && <article className="record"><strong>任务说明</strong><p>{String(run.instruction)}</p>{((run.guidance||[]) as string[]).map((v,i)=><p key={i}>补充 {i+1} · {v}</p>)}</article>}
     {Boolean((run.task_plan as {steps?: unknown[]}|undefined)?.steps?.length) && <PlanDetail run={run} events={events}/>}

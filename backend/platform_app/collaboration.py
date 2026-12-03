@@ -92,6 +92,8 @@ def lock_project(db, org, project):
 
 
 def create_run(db, org, value: RunInput, *, internal=False, extra=None):
+    if value.auto_route and (not value.conversation or value.parent):
+        raise HTTPException(422, "仅会话消息支持自动分流")
     previous_turn = ""
     if value.conversation:
         conversation = db.scalar(

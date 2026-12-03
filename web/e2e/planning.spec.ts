@@ -25,9 +25,9 @@ test("创建统一引擎任务，在刷新后核对步骤和模型用量", async
   const panel = page.getByRole("region", {name: "任务计划"});
   await expect(panel).toContainText("已汇总", {timeout: 80_000});
   await page.reload();
-  await expect(panel).toContainText("版本 1");
   expect(await panel.getByRole("listitem").count()).toBeGreaterThanOrEqual(1);
-  await panel.getByText(/规划调用明细/).click();
+  await panel.getByText("规划详情", {exact:true}).click();
+  await expect(panel).toContainText("版本 1");
   await expect(panel).toContainText(/实际用量 · 输入 \d+ \/ 输出 \d+ Token/);
   if (evidence) await panel.screenshot({path: evidence + "/任务计划.png"});
   await expect(panel).toContainText("初始规划 · 版本待定");

@@ -2,7 +2,7 @@ import json
 from datetime import timedelta
 
 import pytest
-from native_fixture import invoke_tool, native_plan, ordinary_response, response, step
+from native_fixture import count_words_provider, invoke_tool, native_plan, ordinary_response, response, step
 from platform_app import connectors
 from platform_app.db import Record, Run, Session, now
 from platform_app.execution import gateway
@@ -23,6 +23,60 @@ def status(client, key):
 
 def events(client, key, kind):
     return [e for e in client.get(f"/runs/{key}/events").json() if e["kind"] == kind]
+
+
+@pytest.mark.parametrize("mode", ["reply", "single", "planned"])
+def test_chat_model_routes_one_send(client, monkeypatch, mode):
+    model = post(client, "/models", name="会话模型", model="fixture", context_window=24000)
+    agent = employee(client, "测试员工", model["id"], memory=False)
+    conversation = post(client, "/conversations", name="测试对话", agent=agent)["id"]
+    texts = {"reply": "你好", "single": "调用 count_words 统计文字", "planned": "核对并整理交付材料"}
+    if mode == "single":
+        service = post(client, "/mcp-demo")
+        post(client, f"/mcp/{service['id']}/grants", agent=agent, tool="count_words")
+
+    def model_reply(config, payload, timeout):
+        schema = payload.get("response_format", {}).get("json_schema", {}).get("name")
+        if schema == "ChatRoute":
+            assert texts[mode] in payload["messages"][-1]["content"]
+            assert "tools" not in payload
+            return response(
+                {"content": json.dumps({"mode": mode, "answer": "你好！" if mode == "reply" else ""})}, 11, 5
+            )
+        if mode == "single":
+            return count_words_provider(config, payload, timeout)
+        if mode == "planned" and schema == "native_plan":
+            return native_plan(step(1, description="核对材料"), step(2, description="整理交付"))
+        if mode == "reply":
+            pytest.fail("普通消息启动了额外调用")
+        return ordinary_response(config, payload, timeout)
+
+    monkeypatch.setattr(gateway, "provider", model_reply)
+    key = post(
+        client,
+        "/runs",
+        title=texts[mode],
+        instruction=texts[mode],
+        agent=agent,
+        conversation=conversation,
+        auto_route=True,
+    )["id"]
+    result = drain(client, [key])[0]
+    if mode == "single":
+        assert result["status"] == "approval", result.get("error")
+        post(client, f"/runs/{key}/control/approve")
+        result = drain(client, [key])[0]
+        assert len(events(client, key, "tool_completed")) == 1
+    assert result["status"] == "success", result.get("error")
+    assert [entry["mode"] for entry in events(client, key, "chat_routed")] == [mode]
+    phases = [entry["phase"] for entry in events(client, key, "usage")]
+    assert phases.count("routing") == 1
+    if mode == "reply":
+        assert phases == ["routing"] and result["result"] == "你好！" and "task_plan" not in result
+    else:
+        assert "planning" in phases and len(result["task_plan"]["steps"]) == (1 if mode == "single" else 2)
+    chat = client.get(f"/conversations/{conversation}/chat").json()
+    assert chat[-1]["role"] == "assistant" and chat[-1]["text"] == result["result"]
 
 
 @pytest.mark.parametrize(

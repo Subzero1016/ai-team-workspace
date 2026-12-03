@@ -112,6 +112,7 @@ class RunInput(BaseModel):
         return value
 
     skill_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(default=[], max_length=3)
+    auto_route: bool = False
     queue_turn: bool = False
     priority: Literal["normal", "high", "low"] = "normal"
     task_type: str = Field(default="通用", min_length=1, max_length=80)

@@ -101,7 +101,7 @@ Compose 可在停止写入服务后用 `docker compose exec -T postgres pg_dump 
 
 ### 原生 Agent 执行器迁移状态
 
-当前源码中的任务 Worker 使用 CrewAI 1.15.45 的原生 AgentExecutor。普通任务、会话、委派和工作流节点共用模型与工具网关，按持久化检查点恢复。从本次迁移到下一个 API 主版本，创建任务时继续接收旧字段 `execution_mode` 的 `direct` 和 `planned` 两种值并忽略它们。下一主版本计划移除兼容解析。生产切换仍受全量回归验收约束。见 [失败项修复与复测](./deliverables/engine-release/regression-fixes/修复与复测.md) 和 [迁移与回滚说明](./deliverables/engine-release/验收与切换.md)。
+会话只需点击「发送」。模型会直接回复，或根据当前请求选择一步任务执行和多步骤规划。需要规划的任务、委派和工作流节点使用 CrewAI 的原生 AgentExecutor，按持久化检查点恢复。旧 API 客户端可继续发送 `execution_mode`，该字段不影响执行。
 
 ### 验证
 
@@ -151,8 +151,6 @@ pytest 默认创建独立的 PostgreSQL 批次。浏览器测试要求开发或�
 
 ### Worker 恢复与验收
 
-模型回执未知、授权发生变化或检查点与账本不一致时，任务显示「等待人工核实」。MCP 写入结果不明时，Worker 保留原操作 ID。服务须声明 `agent-platform/receipt-resource-v1` 和持久幂等协议，授权须显式允许按键恢复，才能读取 `receipt://operations/{operation_id}`。只读资源返回 JSON，包含 `status=completed`、`operation`、`tool`、`args_digest` 和字符串 `result`。参数摘要使用服务端与平台一致的排序键紧凑 JSON 的 SHA-256。无法核实的任务保留在人工核验状态。
-
-可在任务详情直接点击「继续」。模型回执缺失时，协作台保留原请求的预算记录并重试模型。外部操作结果不明时，协作台按原操作 ID 查询可信回执，核实后继续剩余步骤。
+暂停后可直接点击「继续」，有需要时页面会提示原因。模型回执缺失时，协作台保留原请求的预算记录并重试模型。外部操作结果不明时，协作台按原操作 ID 查询可信回执，核实后继续剩余步骤。MCP 服务须声明 `agent-platform/receipt-resource-v1` 和持久幂等协议，授权须允许按键恢复，才能查询回执。
 
 隔离环境的完整测试命令、服务端写入次数和桌面及手机截图见[本轮整改报告](deliverables/final-review/整改报告.md)。

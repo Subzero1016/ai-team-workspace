@@ -594,13 +594,13 @@ dialog::backdrop {
 .run-detail .record small {overflow-wrap:anywhere}
 @media(max-width:640px){.delivery-contract summary,.run-detail .toolbar button,.tool-contract label {min-height:44px}}
 .task-filters {display:grid;gap:var(--s2)}
-.mobile-filters {display:none}
+.task-filters[hidden] {display:none}
 .file-name,.chat details small {overflow-wrap:anywhere}
 .file-action {position:relative;cursor:pointer}
 .file-action:focus-within {outline:2px solid currentColor;outline-offset:3px}
 .file-action input[type=file] {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 @media(min-width:1100px){.run-detail.inspector-closed{grid-template-columns:minmax(0,1fr) auto}.inspector-closed .inspector h2,.inspector-closed .inspector small{display:none}}
-@media(max-width:640px){.mobile-filters{display:inline-flex}.task-filters:not(.expanded){display:none}.tasks-split .list-pane{max-height:48vh;overflow:auto}}
+@media(max-width:640px){.tasks-split .list-pane{max-height:48vh;overflow:auto}}
 
 /* Workspace areas and progressive disclosure */
 .shell [hidden] {display:none!important}

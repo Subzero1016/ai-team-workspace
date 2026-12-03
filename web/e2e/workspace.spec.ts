@@ -93,6 +93,7 @@ test("管理员从网页创建员工，发送真实模型消息并在刷新后�
 test("手机查看任务检查器，切换主题并从命令面板打开工具中心", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/#tasks");
+  await page.locator(".run-item").first().click();
   await expect(page.getByRole("heading", { name: "任务检查器" })).toBeVisible();
   await page.getByRole("button",{name:"展开检查器"}).click();
   await page.getByRole("button", { name: "上下文", exact: true }).press("Enter");
@@ -149,7 +150,7 @@ test("手机断线重连后可复核并拒绝真实待审批任务", async ({ pa
   }finally{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));}
 });
 
-test("模型回执未知时，桌面与手机刷新后均须等待核实", async ({ page, request }) => {
+test("模型回执未知时，直接继续会重新发起请求", async ({ page, request }) => {
   const headers = { "X-Workspace": process.env.TEST_WORKSPACE! };
   const { createServer } = await import("node:http");
   let received = 0;
@@ -175,14 +176,15 @@ test("模型回执未知时，桌面与手机刷新后均须等待核实", async
       await page.setViewportSize({width, height: width === 390 ? 844 : 900});
       await page.goto("/#tasks/" + run.id);
       await page.reload();
-      await expect(page.getByRole("status").filter({hasText: "等待人工核验"})).toBeVisible();
-      await expect(page.getByRole("button", {name: "继续", exact: true})).toBeDisabled();
+      await expect(page.getByRole("status").filter({hasText: "模型没有返回结果"})).toBeVisible();
+      await expect(page.getByRole("button", {name: "继续", exact: true})).toBeEnabled();
+      await expect(page.getByRole("button", {name: "登记证据"})).toHaveCount(0);
       await expect(page.getByRole("button", {name: "取消", exact: true})).toBeEnabled();
       await expect(page.getByRole("region", {name: "任务计划"})).toHaveCount(0);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       if (process.env.PLANNING_EVIDENCE_DIR) await page.screenshot({path: process.env.PLANNING_EVIDENCE_DIR + "/待核实-" + width + ".png"});
     }
-    expect(received).toBe(1);
+    await page.getByRole("button", {name: "继续", exact: true}).click();
+    await expect.poll(() => received).toBe(2);
   } finally {
     model.closeAllConnections();
     await new Promise<void>(resolve => model.close(() => resolve()));

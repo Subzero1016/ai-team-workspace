@@ -187,7 +187,10 @@ class GovernedLLM(BaseLLM):
         self.check()
         return self._call(messages, None, None, schema, delivery=True)
 
-    def _call(self, messages, tools, functions, schema, *, repair=False, delivery=False):
+    def route_call(self, messages, schema, output_limit):
+        return self._call(messages, None, None, schema, delivery=True, route_output=output_limit)
+
+    def _call(self, messages, tools, functions, schema, *, repair=False, delivery=False, route_output=None):
         original_messages = messages
         text_contract = None
         required = None
@@ -292,7 +295,12 @@ class GovernedLLM(BaseLLM):
                 "json_schema": {"name": "native_plan", "schema": spec},
             }
         elif schema:
-            phase = "observation" if schema.__name__ in {"StepObservation", "NodeVerdict"} else "unknown"
+            if route_output is not None:
+                phase = "routing"
+            elif schema.__name__ in {"StepObservation", "NodeVerdict"}:
+                phase = "observation"
+            else:
+                phase = "unknown"
             contract = schema.model_json_schema()
             if schema.__name__ == "StepObservation":
                 fields = [
@@ -376,7 +384,7 @@ class GovernedLLM(BaseLLM):
             messages = batch
         format_name = payload.get("response_format", {}).get("json_schema", {}).get("name")
         mode = {"anthropic": "json_schema", "deepseek": "json_object"}.get(
-            config["provider"], config.get("structured_output", "json_schema")
+            config.get("provider"), config.get("structured_output", "json_schema")
         )
         payload, object_contract = object_transport(payload, mode)
         messages = payload["messages"]
@@ -413,7 +421,7 @@ class GovernedLLM(BaseLLM):
             self.claim_id,
             tokens,
             window,
-            config["output_reserve"],
+            route_output if route_output is not None else config["output_reserve"],
             phase,
             retry=bool(plan_retry or repair or (delivery and not schema)),
             operation=operation,
@@ -422,7 +430,7 @@ class GovernedLLM(BaseLLM):
         if isinstance(reserved, str):
             message = json.loads(decrypt(reserved))
         else:
-            payload["max_completion_tokens" if config["provider"] == "openai" else "max_tokens"] = reserved[1]
+            payload["max_completion_tokens" if config.get("provider") == "openai" else "max_tokens"] = reserved[1]
             started = time.monotonic()
             try:
                 draft = (
@@ -515,7 +523,7 @@ class GovernedLLM(BaseLLM):
                         event(db, run, "tool_proposal_invalid", action="repair_read_proposal", tool=required)
                     return self._call(original_messages, tools, functions, schema, repair=True)
                 raise HookAborted("模型未提供合规的工具建议") from error
-        if config["provider"] == "anthropic" and payload.get("tool_choice") and not message["tool_calls"]:
+        if config.get("provider") == "anthropic" and payload.get("tool_choice") and not message["tool_calls"]:
             raise HookAborted("Claude 未调用当前步骤要求的工具")
         if calls := message["tool_calls"]:
             if len(calls) != 1 or calls[0]["function"]["name"] not in self._wire:

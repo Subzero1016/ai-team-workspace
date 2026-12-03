@@ -16,6 +16,7 @@ from .execution.actions import (
     prepare_network_dispatch,
     verify_approval,
 )
+from .execution.chat_routing import route_chat
 from .execution.checkpoint import ENGINE, digest, live
 from .execution.crewai_adapter import NativePlanIncomplete, execute_native
 from .execution.native_requests import has_unresolved_receipts
@@ -34,6 +35,7 @@ def execute(key, claim):
         with Session.begin() as db:
             run = live(db, key, claim)
             revision = len(run.data.get("guidance", []))
+            route_conversation = run.data.get("auto_route") and not run.data.get("memory_analysis")
             run.data = {**run.data, "worker_build": BUILD_ID}
             if run.data.get("engine") != ENGINE:
                 run.data = {**run.data, "error": "旧执行记录需要人工核对"}
@@ -82,7 +84,9 @@ def execute(key, claim):
                         raise HTTPException(409, "操作结果待核实")
                     consume_approval(db, run, agent, approval)
                 return
-        final = execute_native(key, claim)
+        routing = route_chat(key, claim) if route_conversation else None
+        direct_reply = routing is not None and routing.mode == "reply"
+        final = routing.answer if direct_reply else execute_native(key, claim)
         with Session.begin() as db:
             run = live(db, key, claim)
             agent, _, _, _ = configurations(db, run)
@@ -92,7 +96,7 @@ def execute(key, claim):
             analysis = run.data.get("memory_analysis")
             readings = scalar_readings(run) if not analysis and not run.data.get("workflow_run") else ()
             org = run.org
-            if not analysis and not run.data.get("workflow_run"):
+            if not direct_reply and not analysis and not run.data.get("workflow_run"):
                 objective = (run.data.get("guidance") or [run.data["instruction"]])[-1]
                 final = receipt_delivery(objective, run.data.get("steps", []), final)
             if readings:
@@ -165,7 +169,7 @@ def execute(key, claim):
                 if pause_unconfirmed(db, run, reason):
                     return
                 if has_unresolved_receipts(db, run):
-                    pause_for_review(db, run, "model_result_unknown", "模型请求缺少确定回执，请人工核对")
+                    pause_for_review(db, run, "model_result_unknown", "模型没有返回结果，点击「继续」重试。")
                     return
                 if isinstance(exc, VerificationRequired) or (
                     isinstance(exc, HTTPException)

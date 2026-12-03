@@ -72,7 +72,7 @@ export const selected = (data: FormData, key: string) => data.get(key) === "on";
 export const number = (data: FormData, key: string, fallback = 0) => Number(data.get(key) || fallback);
 
 export const statusText: Record<string, string> = {
-  queued: "排队中", waiting: "等待依赖", running: "执行中", approval: "等待审批", verification:"等待人工核验",
+  queued: "排队中", waiting: "等待依赖", running: "执行中", approval: "等待审批", verification:"已暂停",
   paused: "已暂停", success: "已完成", failed: "失败", cancelled: "已取消", skipped: "已跳过",
   pending: "待审批", approved: "已通过", rejected: "已拒绝", revoked: "已撤回", unread: "未读", processed: "已处理",
 };

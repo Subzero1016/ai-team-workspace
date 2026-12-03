@@ -101,7 +101,7 @@ def event(db, execution, kind, **data):
 PRIVATE_FIELDS = {
     "secret", "embedding_secret", "receipt_index", "checkpoint_index", "planning_config",
     "capability_snapshot", "offered_tools", "tool_handles", "reserved_grant", "draft_claim",
-    "draft_digest", "active_operation", "receipt", "lease", "plan_request", "plan_effects",
+    "draft_digest", "active_operation", "receipt", "lease", "plan_request", "plan_effects", "chat_routing",
 }
 
 

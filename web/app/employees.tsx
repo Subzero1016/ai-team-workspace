@@ -1,7 +1,7 @@
 "use client";
 import { Button } from "../components/ui/button";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowUp, MessageCircle, KeyRound, Paperclip, Plus, Wrench } from "lucide-react";
+import { ArrowUp, KeyRound, Paperclip, Plus, Wrench } from "lucide-react";
 import { Choices, date, Empty, Field, fields, list, limits, Limits, number, useResource, Row, selected, Status, string, Title, useCall, useRows } from "./client";
 import {stageName} from "./operations";
 import { Artifacts, readStream } from "./tasks";
@@ -56,7 +56,6 @@ export function Chat({ current, onRun, onFork, employee }: { current: Row; onRun
   const scope = "desk.draft."+[sessionStorage.getItem("desk.company")||"local",current.agent,current.project||"personal",current.id||"new"].join(".");
   const sending=useRef(false);
   const bottom=useRef<HTMLDivElement>(null);
-  const input=useRef<HTMLTextAreaElement>(null);
   const [sharing, setSharing] = useState<Row>();
   const [search, setSearch] = useState("");
   const [instruction, setInstruction] = useState(()=>sessionStorage.getItem(scope)||"");
@@ -90,7 +89,7 @@ export function Chat({ current, onRun, onFork, employee }: { current: Row; onRun
     try {
       const conversation=current.id || (await call("/conversations","POST",{name:instruction.trim().slice(0,48),agent:current.agent,project:current.project||""}))?.id;
       if(!conversation)return;
-      const result=await call("/runs","POST",{title:instruction.trim().slice(0,55),queue_turn:live,instruction,agent:current.agent,project:current.project||"",conversation,attachments});
+      const result=await call("/runs","POST",{title:instruction.trim().slice(0,55),auto_route:true,queue_turn:live,instruction,agent:current.agent,project:current.project||"",conversation,attachments});
       if(result){sessionStorage.removeItem(scope);sessionStorage.removeItem(scope+".files");setInstruction("");setAttachments([]);setDraft("");}
       else if(!current.id){const next=scope.slice(0,-3)+conversation;sessionStorage.setItem(next,instruction);sessionStorage.setItem(next+".files",JSON.stringify(attachments));}
       if(!current.id)onFork(conversation);
@@ -99,21 +98,21 @@ export function Chat({ current, onRun, onFork, employee }: { current: Row; onRun
   return <div className="chat">
     <div className="conversation">
       {!rows.length&&!draft&&<div className="chat-welcome"><span className="welcome-avatar">{String(employee?.avatar||employee?.name?.slice(0,1)||"✦")}</span>
-      <h2>和{employee?.name||"员工"}开始对话</h2><p>发一条消息，或把一件事交给我。</p>
-      <div className="starter-actions">{["帮我梳理资料","一起制定计划"].map(t=><button key={t} onClick={()=>{edit(t+"：");input.current?.focus();}}><MessageCircle size={15}/>{t}</button>)}</div></div>}
+      <h2>和{employee?.name||"员工"}开始对话</h2></div>}
       {rows.map(row => <div className={`bubble ${row.role === "user" ? "human" : "assistant"}`} key={row.id}><span>{row.role === "user" ? "你" : "员工"} · {date(row.created)}</span><p>{row.text}</p><details className="msg-actions"><summary>消息操作</summary><button className="link" aria-pressed={!!row.pinned} onClick={() => call(`/conversations/${current.id}/chat/${row.id}/pin?pinned=${!row.pinned}`, "PUT")}>{row.pinned ? "取消置顶" : "置顶到上下文"}</button><button className="link" onClick={async()=>{const target=await call(`/conversations/${current.id}/chat/${row.id}/continue`,"POST");if(target)onFork(target.id);}}>引用到新会话</button><button className="link" onClick={() => setSharing(row)}>分享摘录</button></details></div>)}
       {live && draft && <div className="bubble assistant"><span>员工回复</span><p>{draft}</p></div>}
     <div ref={bottom}/></div>
     {current.id&&<details className="chat-more"><summary>检索与上下文</summary><input aria-label="搜索会话" placeholder="搜索历史消息" value={search} onChange={e=>setSearch(e.target.value)}/><ChatSummaries conversation={current.id} run={recent?.id}/></details>}
     {sharing && <ShareExcerpt key={sharing.id} current={current} message={sharing} close={() => setSharing(undefined)}/>}
-    {recent && <div className="run-strip"><div className="toolbar"><Status status={recent.status}/><button onClick={() => onRun(recent.id)}>{recent.status==="approval"?"处理审批":"查看执行进展"}</button>
+    {recent && !(recent.auto_route && recent.status === "success" && !recent.task_plan) && <div className="run-strip"><div className="toolbar"><Status status={recent.status}/><button onClick={() => onRun(recent.id)}>{recent.status==="approval"?"处理审批":"查看执行进展"}</button>
+      {recent.status==="paused"&&recent.engine!=="legacy"&&<button className="primary" disabled={busy} onClick={()=>call("/runs/"+recent.id+"/control/resume","POST")}>继续</button>}
       {live&&<button disabled={busy} onClick={()=>call("/runs/"+recent.id+"/control/cancel","POST")}>取消任务</button>}
       {recent.status==="failed"&&!recent.verification_required&&<button disabled={busy} onClick={()=>call("/runs/"+recent.id+"/control/retry","POST")}>重试</button>}
-      {recent.status === "failed" && <small>{String(recent.error || "")}</small>}</div>
+      {["paused", "failed"].includes(recent.status || "") && !!recent.error && <small>{String(recent.error)}</small>}</div>
       {progress.length>0&&<details><summary>执行记录 · {progress.length}</summary>{progress.slice(-8).map(e=><p key={e.id}>{date(e.created)} · {stageName[String(e.kind)]||String(e.kind)} {typeof e.tool==="string"?e.tool:""}</p>)}</details>}
       {files.some(f=>f.parent===recent.id)&&<Artifacts run={recent.id} project={current.project||""} allowUpload={false}/>}</div>}
     <form onSubmit={post} className="composer">
-      <textarea ref={input} aria-label="消息" placeholder="输入消息或下达任务…" value={instruction} onKeyDown={e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} onChange={event => edit(event.target.value)} required maxLength={32000}/>
+      <textarea aria-label="消息" placeholder="输入消息…" value={instruction} onKeyDown={e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} onChange={event => edit(event.target.value)} required maxLength={32000}/>
       <div className="toolbar">
         <label className="attachment"><Paperclip size={16}/> 上传并引用<input type="file" onChange={async e => {
           const file = e.target.files?.[0]; if (!file) return;

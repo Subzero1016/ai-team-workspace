@@ -738,7 +738,8 @@ def test_recall_includes_older_active_memories(client):
         assert hits[0].data["text"] == "早期唯一职业记忆"
 
 
-def test_private_memory_analysis_uses_explicit_model(client, monkeypatch):
+@pytest.mark.parametrize("auto_route", [False, True])
+def test_private_memory_analysis_uses_explicit_model(client, monkeypatch, auto_route):
     first, analyzer = [
         post(client, "/models", name=name, model=name)["id"] for name in ["工作模型", "分析模型"]
     ]
@@ -751,12 +752,19 @@ def test_private_memory_analysis_uses_explicit_model(client, monkeypatch):
             if connection["model"] == "分析模型":
                 assert "原始答复" in messages[-1]["content"] or "独立分析" in messages[-1]["content"]
                 return Completion("独立分析", 3, 2, 1)
+            if auto_route:
+                return Completion(json.dumps({"mode": "reply", "answer": "原始答复"}), 3, 2, 1)
             return Completion("原始答复", 3, 2, 1)
 
     monkeypatch.setattr(models, "adapter", Engine())
-    job = post(client, "/runs", agent=agent, title="任务", instruction="执行")
+    conversation = post(client, "/conversations", name="对话", agent=agent)["id"] if auto_route else ""
+    job = post(
+        client, "/runs", agent=agent, title="任务", instruction="执行",
+        auto_route=auto_route, conversation=conversation,
+    )
     assert drain(client, [job["id"]])[0]["result"] == "原始答复"
-    assert calls == ["工作模型", "工作模型", "分析模型", "分析模型"]
+    models_used_for_reply = ["工作模型"] * (1 if auto_route else 2)
+    assert calls == [*models_used_for_reply, "分析模型", "分析模型"]
     entry = client.get(f"/memory?agent={agent}").json()[0]
     assert (entry["text"], entry["analysis_model"]) == ("独立分析", analyzer)
     assert client.get("/memory").json() == []

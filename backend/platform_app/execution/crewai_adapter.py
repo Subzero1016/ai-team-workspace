@@ -196,6 +196,8 @@ def execute_native(key, claim):
 
         agent, project, connection, _ = configurations(db, run)
         call_limit = limits_for(run, agent, project, connection)["max_calls"]
+        if run.data.get("chat_routing") and segment == "task":
+            call_limit -= 1
         # Reserve room for planning, checking each step and synthesizing the answer.
         if handoff or run.parent:
             call_limit = max(1, call_limit // 2)
@@ -206,6 +208,8 @@ def execute_native(key, claim):
             # A workflow already divides the parent objective into bounded node tasks.
             step_limit = 1
         if not wire and single_calculation(objective):
+            step_limit = 1
+        if segment == "task" and (run.data.get("chat_routing") or {}).get("mode") == "single":
             step_limit = 1
         lightweight = bool(
             contract and not wire and (contract.kind != "text" or contract.equals or contract.review)

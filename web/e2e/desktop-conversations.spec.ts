@@ -57,6 +57,7 @@ test("从桌面对话创建员工、切换草稿并管理真实会话", async ({
   await page.getByRole("button", { name: "发送", exact: true }).click();
   const run = await (await posted).json();
   expect(run.id).toBeTruthy();
+  expect(run.auto_route).toBe(true);
   await page
     .locator(".rail-agents button")
     .filter({ hasText: "记录员" })
@@ -68,6 +69,11 @@ test("从桌面对话创建员工、切换草稿并管理真实会话", async ({
     });
     return (await response.json()).status;
   }, { timeout: 45_000 }).toBe("success");
+  const finished = await (await request.get("/api/runs/" + run.id, {
+    headers: { "X-Workspace": space.id },
+  })).json();
+  expect(finished.calls).toBe(1);
+  expect(finished.task_plan).toBeUndefined();
   await page.getByRole("button", { name: "会话历史" }).click();
   await dialog.getByRole("button", { name: "新会话" }).click();
   await page.getByRole("button", { name: "会话历史" }).click();
