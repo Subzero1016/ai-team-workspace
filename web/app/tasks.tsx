@@ -8,12 +8,24 @@ import { Download, FileText, Plus, Upload } from "lucide-react";
 import { Choices, date, planVersion, metric, validMetric, decimal, Empty, Field, fields, list, limits, Limits, request, useResource, Row, Status, string, Title, useCall, useRows } from "./client";
 
 async function streamBatch(id: string, after: number, signal: AbortSignal, read: (row: Row) => void, includeDeltas: boolean) {
-  const response = await fetch(`/api/runs/${id}/stream?after=${after}&include_deltas=${includeDeltas}`, { signal, headers: workspaceHeaders() });
+  // Abort a pending connection, but close an established stream through its reader.
+  const connecting = new AbortController();
+  const stopConnecting = () => connecting.abort();
+  signal.addEventListener("abort", stopConnecting, { once: true });
+  let response: Response;
+  try {
+    response = await fetch(`/api/runs/${id}/stream?after=${after}&include_deltas=${includeDeltas}`, { signal: connecting.signal, headers: workspaceHeaders() });
+  } finally {
+    signal.removeEventListener("abort", stopConnecting);
+  }
   if (!response.ok || !response.body) throw new Error("无法订阅任务事件");
   const stream = response.body.getReader();
+  const stopReading = () => { void stream.cancel().catch(() => {}); };
+  signal.addEventListener("abort", stopReading, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
   try {
+    if (signal.aborted) { stopReading(); return; }
     for (;;) {
       const result = await stream.read();
       if (result.done) break;
@@ -26,11 +38,14 @@ async function streamBatch(id: string, after: number, signal: AbortSignal, read:
       }
     }
   } finally {
+    signal.removeEventListener("abort", stopReading);
     stream.releaseLock();
   }
 }
 
 export async function readStream(id: string, signal: AbortSignal, read: (row: Row) => void, {cursor = 0, includeDeltas = true} = {}) {
+  // React development mode can dispose a subscription immediately after mounting it.
+  await Promise.resolve();
   while (!signal.aborted) {
     try {
       await streamBatch(id, cursor, signal, row => {
@@ -265,14 +280,16 @@ function RunDetail({ run, rows }: { run: Row; rows: Row[] }) {
   const [pane,setPane]=useState("概览");
   const lastEvent = useRef(0);
   const [streamEvents, setEvents] = useState<Row[]>([]);
+  const live = ["queued", "running", "waiting"].includes(run.status || "");
   useEffect(() => {
+    if (!live) return;
     const controller = new AbortController();
     readStream(run.id, controller.signal, event => {
       lastEvent.current = Number(event.id);
       setEvents(previous => [...previous, event]);
     }, {cursor: lastEvent.current, includeDeltas: false}).catch(() => { /* Persisted event list remains available. */ });
     return () => controller.abort();
-  }, [run.id, run.status]);
+  }, [run.id, live]);
   const saved = useRows(`/runs/${run.id}/events?include_deltas=false`, true, 1700).rows;
   const savedIds = new Set(saved.map(row => row.id));
   const events = [...saved, ...streamEvents.filter(row => !savedIds.has(row.id))]
